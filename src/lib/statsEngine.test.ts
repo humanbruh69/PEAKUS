@@ -160,3 +160,86 @@ test('normalizeHex and getContrastTextColor handle 3-digit, 6-digit, and light/d
   assert.equal(getContrastTextColor('#ffffff'), '#0d0e16');
 });
 
+test('computeTaskBreakdown resolves live task titles, General Focus fallback, and time ranges', async () => {
+  const { computeTaskBreakdown } = await import('./statsEngine');
+  const refDate = new Date('2026-11-12T18:00:00');
+  const todayMidnight = getLocalStartOfDay(refDate);
+  const twoDaysAgo = addLocalDays(todayMidnight, -2).getTime() + 10 * 3600000;
+  const tenDaysAgo = addLocalDays(todayMidnight, -10).getTime() + 10 * 3600000;
+  const fortyDaysAgo = addLocalDays(todayMidnight, -40).getTime() + 10 * 3600000;
+
+  const tasks: Task[] = [
+    { id: 't-math', title: 'Linear Algebra (Renamed)', done: false, createdAt: 1, updatedAt: 2, subtasks: [] },
+    { id: 't-code', title: 'Peakus Backend', done: true, createdAt: 1, updatedAt: 2, subtasks: [] },
+  ];
+
+  const sessions: Session[] = [
+    {
+      id: 's1',
+      kind: 'focus',
+      start: twoDaysAgo,
+      end: twoDaysAgo + 90 * 60000,
+      ms: 90 * 60000,
+      completed: true,
+      taskId: 't-math',
+      title: 'Old Math Title',
+    },
+    {
+      id: 's2',
+      kind: 'focus',
+      start: todayMidnight.getTime() + 9 * 3600000,
+      end: todayMidnight.getTime() + 9 * 3600000 + 30 * 60000,
+      ms: 30 * 60000,
+      completed: true,
+      taskId: null,
+      title: '',
+    },
+    {
+      id: 's3',
+      kind: 'focus',
+      start: tenDaysAgo,
+      end: tenDaysAgo + 60 * 60000,
+      ms: 60 * 60000,
+      completed: true,
+      taskId: 't-code',
+      title: 'Peakus Backend',
+    },
+    {
+      id: 's4',
+      kind: 'focus',
+      start: fortyDaysAgo,
+      end: fortyDaysAgo + 60 * 60000,
+      ms: 60 * 60000,
+      completed: false,
+      taskId: 't-code',
+      title: 'Peakus Backend',
+    },
+    {
+      id: 'b1',
+      kind: 'break',
+      start: twoDaysAgo,
+      end: twoDaysAgo + 15 * 60000,
+      ms: 15 * 60000,
+      completed: true,
+    },
+  ];
+
+  const range7 = computeTaskBreakdown(sessions, tasks, 7, refDate);
+  assert.equal(range7.totalFocusMs, 120 * 60000);
+  assert.equal(range7.items.length, 2);
+  assert.equal(range7.items[0].taskId, 't-math');
+  assert.equal(range7.items[0].title, 'Linear Algebra (Renamed)');
+  assert.equal(range7.items[0].sharePct, 75);
+  assert.equal(range7.items[1].title, 'General Focus');
+  assert.equal(range7.items[1].sharePct, 25);
+
+  const range14 = computeTaskBreakdown(sessions, tasks, 14, refDate);
+  assert.equal(range14.totalFocusMs, 180 * 60000);
+  assert.equal(range14.items.find(i => i.taskId === 't-code')?.done, true);
+
+  const rangeAll = computeTaskBreakdown(sessions, tasks, 'all', refDate);
+  assert.equal(rangeAll.totalFocusMs, 240 * 60000);
+  assert.equal(rangeAll.items.find(i => i.taskId === 't-code')?.completedCount, 1);
+  assert.equal(rangeAll.items.find(i => i.taskId === 't-code')?.totalCount, 2);
+});
+

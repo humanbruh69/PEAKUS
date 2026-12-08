@@ -1,4 +1,4 @@
-export type AppMode = 'home' | 'focus' | 'ambient';
+export type AppMode = 'home' | 'focus' | 'ambient' | 'spaces';
 export type ModeKey = AppMode;
 export type TimerPhase = 'focus' | 'short' | 'long';
 export type TimerStatus = 'idle' | 'running' | 'paused';
@@ -126,6 +126,7 @@ export interface Settings {
     home: ModeConfig;
     focus: ModeConfig;
     ambient: ModeConfig;
+    spaces?: ModeConfig;
   };
   clock: ClockSettings;
   timer: TimerSettings;
@@ -175,6 +176,7 @@ export interface Session {
   ms: number;
   plannedMs?: number;
   completed: boolean;
+  hardcore?: boolean;
   taskId?: string | null;
   title?: string;
 }

@@ -21,6 +21,7 @@ interface YouTubeMusicPlayerProps {
   playing: boolean;
   volume: number;
   muted: boolean;
+  loopTrack?: boolean;
   onTelemetry: (telemetry: MusicPlaybackTelemetry) => void;
   onEnded?: () => void;
   onTitleResolved?: (title: string) => void;
@@ -80,15 +81,15 @@ function loadYouTubeIframeAPI(): Promise<void> {
 }
 
 export const YouTubeMusicPlayer = React.forwardRef<YouTubeMusicPlayerHandle, YouTubeMusicPlayerProps>(
-  ({ youtubeId, playing, volume, muted, onTelemetry, onEnded, onTitleResolved }, ref) => {
+  ({ youtubeId, playing, volume, muted, loopTrack = true, onTelemetry, onEnded, onTitleResolved }, ref) => {
     const hostRef = useRef<HTMLDivElement>(null);
     const playerRef = useRef<any>(null);
     const readyRef = useRef(false);
     const activeVideoIdRef = useRef<string>('');
     const hasActivatedRef = useRef(false);
 
-    const latestPropsRef = useRef({ youtubeId, playing, volume, muted, onTelemetry, onEnded, onTitleResolved });
-    latestPropsRef.current = { youtubeId, playing, volume, muted, onTelemetry, onEnded, onTitleResolved };
+    const latestPropsRef = useRef({ youtubeId, playing, volume, muted, loopTrack, onTelemetry, onEnded, onTitleResolved });
+    latestPropsRef.current = { youtubeId, playing, volume, muted, loopTrack, onTelemetry, onEnded, onTitleResolved };
 
     if (playing) {
       hasActivatedRef.current = true;
@@ -166,6 +167,13 @@ export const YouTubeMusicPlayer = React.forwardRef<YouTubeMusicPlayerHandle, You
           if (activeVideoIdRef.current !== youtubeId) {
             activeVideoIdRef.current = youtubeId;
             try {
+              const safeVol = clampVolume(latestPropsRef.current.volume);
+              playerRef.current.setVolume?.(safeVol);
+              if (latestPropsRef.current.muted || safeVol === 0) {
+                playerRef.current.mute?.();
+              } else {
+                playerRef.current.unMute?.();
+              }
               if (latestPropsRef.current.playing) {
                 playerRef.current.loadVideoById(youtubeId);
               } else {
@@ -229,9 +237,18 @@ export const YouTubeMusicPlayer = React.forwardRef<YouTubeMusicPlayerHandle, You
             },
             onStateChange: (ev: any) => {
               if (canceled) return;
-              const YTState = window.YT?.PlayerState || { ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3 };
+              const YTState = window.YT?.PlayerState || { ENDED: 0, PLAYING: 1, PAUSED: 2, BUFFERING: 3, CUED: 5 };
               const p = ev.target;
               try {
+                if (ev.data === YTState.PLAYING || ev.data === YTState.CUED) {
+                  const safeVol = clampVolume(latestPropsRef.current.volume);
+                  p.setVolume?.(safeVol);
+                  if (latestPropsRef.current.muted || safeVol === 0) {
+                    p.mute?.();
+                  } else {
+                    p.unMute?.();
+                  }
+                }
                 const dur = Number(p.getDuration?.() || 0);
                 const cur = Number(p.getCurrentTime?.() || 0);
                 const data = p.getVideoData?.();
@@ -247,9 +264,10 @@ export const YouTubeMusicPlayer = React.forwardRef<YouTubeMusicPlayerHandle, You
                   videoTitle: data?.title,
                 });
                 if (ev.data === YTState.ENDED) {
-                  // Loop single track seamlessly or notify parent
-                  p.seekTo?.(0, true);
-                  p.playVideo?.();
+                  if (latestPropsRef.current.loopTrack !== false) {
+                    p.seekTo?.(0, true);
+                    p.playVideo?.();
+                  }
                   latestPropsRef.current.onEnded?.();
                 }
               } catch {}
@@ -270,6 +288,13 @@ export const YouTubeMusicPlayer = React.forwardRef<YouTubeMusicPlayerHandle, You
       if (!p || !readyRef.current) return;
       try {
         if (playing) {
+          const safeVol = clampVolume(latestPropsRef.current.volume);
+          p.setVolume?.(safeVol);
+          if (latestPropsRef.current.muted || safeVol === 0) {
+            p.mute?.();
+          } else {
+            p.unMute?.();
+          }
           p.playVideo?.();
         } else {
           p.pauseVideo?.();

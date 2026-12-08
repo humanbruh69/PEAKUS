@@ -14,6 +14,9 @@ export interface RoomMemberLike {
   userId: string;
   displayName: string;
   status: 'focusing' | 'break' | 'idle';
+  timerPhase?: 'focus' | 'short' | 'long';
+  timerRemainingMs?: number;
+  timerTargetEndAt?: number | null;
   todayFocusMs: number;
   isHost: boolean;
   joinedAt: number;
@@ -114,25 +117,6 @@ export function pickNextHostMember<T extends { userId: string; joinedAt: number 
   return candidates[0] ?? null;
 }
 
-export function formatSprintCountdown(
-  sprintStartAt: number | null | undefined,
-  now = Date.now()
-): { active: boolean; ready: boolean; secondsLeft: number } {
-  if (!sprintStartAt || sprintStartAt <= 0) {
-    return { active: false, ready: false, secondsLeft: 0 };
-  }
-  const diffMs = sprintStartAt - now;
-  if (diffMs <= 0) {
-    // Considered ready to fire within a 15s grace window
-    return { active: false, ready: diffMs > -15000, secondsLeft: 0 };
-  }
-  return {
-    active: true,
-    ready: false,
-    secondsLeft: Math.ceil(diffMs / 1000),
-  };
-}
-
 export function computeUnreadMessagesCount(
   messages: RoomMessageLike[],
   currentUid: string | undefined,
@@ -153,3 +137,119 @@ export function sortRoomMessagesChronologically<T extends { id: string; createdA
     return String(a.id || '').localeCompare(String(b.id || ''));
   });
 }
+
+export function formatCompactTimer(ms: number): string {
+  const totalSec = Math.max(0, Math.ceil(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+export interface MemberLiveCountdown {
+  phase: 'focus' | 'short' | 'long';
+  remainingMs: number;
+  overtimeMs: number;
+  isRunning: boolean;
+  isBreakOvertime: boolean;
+}
+
+export function computeMemberLiveCountdown(
+  member: Pick<RoomMemberLike, 'status' | 'timerPhase' | 'timerRemainingMs' | 'timerTargetEndAt'>,
+  now = Date.now()
+): MemberLiveCountdown | null {
+  const phase: 'focus' | 'short' | 'long' =
+    member.timerPhase === 'short' || member.timerPhase === 'long'
+      ? member.timerPhase
+      : member.status === 'break'
+      ? 'short'
+      : 'focus';
+
+  const isRunning = member.status === 'focusing' || member.status === 'break';
+
+  if (isRunning && typeof member.timerTargetEndAt === 'number' && member.timerTargetEndAt > 0) {
+    const diff = member.timerTargetEndAt - now;
+    if (diff >= 0) {
+      return {
+        phase,
+        remainingMs: diff,
+        overtimeMs: 0,
+        isRunning: true,
+        isBreakOvertime: false,
+      };
+    }
+    return {
+      phase,
+      remainingMs: 0,
+      overtimeMs: -diff,
+      isRunning: true,
+      isBreakOvertime: member.status === 'break',
+    };
+  }
+
+  if (typeof member.timerRemainingMs === 'number' && member.timerRemainingMs > 0) {
+    return {
+      phase,
+      remainingMs: member.timerRemainingMs,
+      overtimeMs: 0,
+      isRunning: false,
+      isBreakOvertime: false,
+    };
+  }
+
+  return null;
+}
+
+export interface RoomAccountabilitySummary {
+  totalMembers: number;
+  focusingCount: number;
+  breakCount: number;
+  idleCount: number;
+  overtimeBreakCount: number;
+  activeFocusRatioPct: number;
+  overtimeUserIds: string[];
+}
+
+export function computeRoomAccountabilitySummary(
+  members: Array<
+    Pick<RoomMemberLike, 'userId' | 'status' | 'timerPhase' | 'timerRemainingMs' | 'timerTargetEndAt'>
+  >,
+  now = Date.now()
+): RoomAccountabilitySummary {
+  let focusingCount = 0;
+  let breakCount = 0;
+  let idleCount = 0;
+  const overtimeUserIds: string[] = [];
+
+  for (const m of members) {
+    if (m.status === 'focusing') {
+      focusingCount++;
+    } else if (m.status === 'break') {
+      breakCount++;
+      const countdown = computeMemberLiveCountdown(m, now);
+      if (countdown?.isBreakOvertime || (countdown && countdown.remainingMs > 25 * 60000)) {
+        overtimeUserIds.push(m.userId);
+      }
+    } else {
+      idleCount++;
+    }
+  }
+
+  const totalMembers = members.length;
+  const activeFocusRatioPct =
+    totalMembers > 0 ? Math.round((focusingCount / totalMembers) * 100) : 0;
+
+  return {
+    totalMembers,
+    focusingCount,
+    breakCount,
+    idleCount,
+    overtimeBreakCount: overtimeUserIds.length,
+    activeFocusRatioPct,
+    overtimeUserIds,
+  };
+}
+

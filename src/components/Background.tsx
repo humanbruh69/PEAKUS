@@ -1,16 +1,27 @@
-import React, { useEffect, useRef, useState } from 'react';
-import type { Settings, ModeKey } from '../types';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Settings, ModeKey, BackgroundConfig } from '../types';
 import { SCENES, W0, H0, renderScene } from '../lib/scenes';
 import { type AnimationInstance } from '../lib/animations';
 import { imageDB } from '../lib/imageDB';
 import { DEFAULTS } from '../lib/constants';
 import { clone } from '../lib/utils';
 import { buildBackgroundEmbedUrl } from '../lib/youtube';
+import type { RoomSpace } from '../lib/spacesCatalog';
+import {
+  computeSyncedSpacePositionSeconds,
+  resolveBackgroundYouTubeAudio,
+  shouldSeekForSyncDrift,
+} from '../lib/spacesExperience';
 
 interface BackgroundProps {
   settings: Settings;
   onUpdateModeBg?: (mode: ModeKey, bg: any) => void;
   onErrorToast?: (msg: string) => void;
+  spaceMuted?: boolean;
+  spaceVolume?: number;
+  activeRoomSpace?: RoomSpace | null;
+  inRoom?: boolean;
+  onSpacePlaybackSample?: (sample: { currentTime: number; duration: number }) => void;
 }
 
 const sceneCache = new Map<string, string>();
@@ -44,20 +55,54 @@ function getSceneURL(scene: any, width: number): string {
   return url;
 }
 
-export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg, onErrorToast }) => {
+export const Background: React.FC<BackgroundProps> = ({
+  settings,
+  onUpdateModeBg,
+  onErrorToast,
+  spaceMuted = true,
+  spaceVolume = 35,
+  activeRoomSpace = null,
+  inRoom = false,
+  onSpacePlaybackSample,
+}) => {
   const wrapRef = useRef<HTMLDivElement>(null);
   const layer0Ref = useRef<HTMLDivElement>(null);
   const layer1Ref = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoElRef = useRef<HTMLVideoElement>(null);
+  const ytIframeRef = useRef<HTMLIFrameElement>(null);
+  const spacePlaybackRef = useRef<{ currentTime: number; duration: number }>({
+    currentTime: 0,
+    duration: 0,
+  });
+  const onSpacePlaybackSampleRef = useRef(onSpacePlaybackSample);
+  onSpacePlaybackSampleRef.current = onSpacePlaybackSample;
 
   const [activeLayer, setActiveLayer] = useState<0 | 1>(0);
   const [baseBg, setBaseBg] = useState<string>('#0d0b1a');
   const [uploadedVideoUrl, setUploadedVideoUrl] = useState<string | null>(null);
 
   const mode = settings.mode;
-  const cfg = settings.modes[mode] || DEFAULTS.modes[mode];
-  const bg = cfg.bg;
+  const rawCfg = settings.modes[mode] || (DEFAULTS.modes as any)[mode] || DEFAULTS.modes.focus;
+
+  // In spaces mode, shared space video only plays when inside an active Study Room
+  const bg: BackgroundConfig =
+    mode === 'spaces'
+      ? inRoom
+        ? activeRoomSpace?.youtubeId
+          ? {
+              kind: 'youtube',
+              youtubeId: activeRoomSpace.youtubeId,
+              youtubeTitle: activeRoomSpace.title,
+            }
+          : rawCfg.bg
+        : DEFAULTS.modes.focus.bg
+      : rawCfg.bg;
+
+  const cfg = {
+    ...rawCfg,
+    bg,
+  };
 
   const animEnabled = settings.appearance.animation;
   const activeLayerRef = useRef(0);
@@ -83,6 +128,116 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
       });
     }
   }, [uploadedVideoUrl, bg.videoUrl, bg.kind]);
+
+  // Sync YouTube ambient space volume & mute state via IFrame postMessage API.
+  // Strictly isolated to active Spaces mode inside a room — personal tabs stay muted.
+  const audioPolicy = resolveBackgroundYouTubeAudio({
+    mode,
+    inRoom,
+    bgKind: bg.kind,
+    youtubeId: bg.youtubeId,
+    spaceMuted,
+    spaceVolume,
+  });
+
+  const syncYouTubeAudio = useCallback(() => {
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    try {
+      if (audioPolicy.allowAudio) {
+        if (audioPolicy.sendVolume) {
+          win.postMessage(
+            JSON.stringify({ event: 'command', func: 'setVolume', args: [audioPolicy.volume] }),
+            '*'
+          );
+        }
+        win.postMessage(
+          JSON.stringify({ event: 'command', func: audioPolicy.muted ? 'mute' : 'unMute', args: [] }),
+          '*'
+        );
+      } else {
+        win.postMessage(JSON.stringify({ event: 'command', func: 'mute', args: [] }), '*');
+      }
+    } catch {}
+  }, [audioPolicy.allowAudio, audioPolicy.muted, audioPolicy.sendVolume, audioPolicy.volume]);
+
+  useEffect(() => {
+    if (bg.kind === 'youtube' && bg.youtubeId) {
+      syncYouTubeAudio();
+    }
+  }, [bg.kind, bg.youtubeId, mode, inRoom, syncYouTubeAudio]);
+
+  // Listen to YouTube IFrame postMessage telemetry so Spaces stays aware of playback position & duration
+  useEffect(() => {
+    if (!audioPolicy.allowAudio) return;
+    const handleMessage = (ev: MessageEvent) => {
+      const win = ytIframeRef.current?.contentWindow;
+      if (!win || ev.source !== win) return;
+      try {
+        const parsed = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+        if (!parsed || typeof parsed !== 'object') return;
+        const info = parsed.info;
+        if (info && typeof info === 'object') {
+          const nextCur =
+            typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)
+              ? info.currentTime
+              : spacePlaybackRef.current.currentTime;
+          const nextDur =
+            typeof info.duration === 'number' && Number.isFinite(info.duration)
+              ? info.duration
+              : spacePlaybackRef.current.duration;
+          if (
+            nextCur !== spacePlaybackRef.current.currentTime ||
+            nextDur !== spacePlaybackRef.current.duration
+          ) {
+            spacePlaybackRef.current = { currentTime: nextCur, duration: nextDur };
+            onSpacePlaybackSampleRef.current?.(spacePlaybackRef.current);
+          }
+        }
+      } catch {}
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+  }, [audioPolicy.allowAudio]);
+
+  const initialSpaceStartSec = useMemo(() => {
+    if (!audioPolicy.allowAudio || !activeRoomSpace || activeRoomSpace.youtubeId !== bg.youtubeId) {
+      return 0;
+    }
+    return Math.floor(computeSyncedSpacePositionSeconds(activeRoomSpace, Date.now()));
+    // Only recompute initial iframe start timestamp when video ID or room changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [audioPolicy.allowAudio, bg.youtubeId, inRoom]);
+
+  const syncSpacePlaybackPosition = useCallback(() => {
+    if (!audioPolicy.allowAudio || !activeRoomSpace || activeRoomSpace.youtubeId !== bg.youtubeId) {
+      return;
+    }
+    if (!activeRoomSpace.startedAt) return;
+    const win = ytIframeRef.current?.contentWindow;
+    if (!win) return;
+    const targetSec = computeSyncedSpacePositionSeconds(activeRoomSpace, Date.now());
+    const localSec = spacePlaybackRef.current.currentTime;
+    const knownDur = activeRoomSpace.durationSeconds || spacePlaybackRef.current.duration || 0;
+    if (shouldSeekForSyncDrift(localSec, targetSec, knownDur, 2.5)) {
+      try {
+        win.postMessage(
+          JSON.stringify({ event: 'command', func: 'seekTo', args: [targetSec, true] }),
+          '*'
+        );
+        spacePlaybackRef.current = { ...spacePlaybackRef.current, currentTime: targetSec };
+      } catch {}
+    }
+  }, [audioPolicy.allowAudio, activeRoomSpace, bg.youtubeId]);
+
+  useEffect(() => {
+    syncSpacePlaybackPosition();
+  }, [
+    syncSpacePlaybackPosition,
+    activeRoomSpace?.startedAt,
+    activeRoomSpace?.anchorSeconds,
+    activeRoomSpace?.youtubeId,
+  ]);
 
   // Set background images, videos, and embeds
   useEffect(() => {
@@ -194,7 +349,7 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
       } catch (e) {
         console.warn('Background unavailable', e);
         if (onUpdateModeBg) {
-          onUpdateModeBg(mode, clone(DEFAULTS.modes[mode].bg));
+          onUpdateModeBg(mode, clone((DEFAULTS.modes as any)[mode]?.bg || DEFAULTS.modes.focus.bg));
         }
         if (onErrorToast) {
           onErrorToast('Could not load background; restored default.');
@@ -206,7 +361,7 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
     return () => {
       canceled = true;
     };
-  }, [bg.kind, bg.id, bg.color, bg.youtubeId, bg.videoUploadId, bg.videoUrl, mode]);
+  }, [bg.kind, bg.id, bg.color, bg.youtubeId, bg.videoUploadId, bg.videoUrl, mode, inRoom, activeRoomSpace?.youtubeId]);
 
   // Position layers
   useEffect(() => {
@@ -304,19 +459,44 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
             {bg.kind === 'youtube' && bg.youtubeId && (
               <div
                 className="absolute inset-0 overflow-hidden pointer-events-none flex items-center justify-center"
+                data-testid="youtubeBackgroundWrap"
+                data-youtube-id={bg.youtubeId}
                 style={{ zIndex: 1 }}
               >
                 {/* High-res YouTube thumbnail as instant backdrop / fallback */}
                 <div
                   className="absolute inset-0 bg-cover bg-center"
                   style={{
-                    backgroundImage: `url("https://img.youtube.com/vi/${bg.youtubeId}/maxresdefault.jpg"), url("https://img.youtube.com/vi/${bg.youtubeId}/hqdefault.jpg")`,
+                    backgroundImage: `url("https://i.ytimg.com/vi/${bg.youtubeId}/hqdefault.jpg")`,
                   }}
                 />
                 <iframe
-                  src={buildBackgroundEmbedUrl(bg.youtubeId)}
+                  key={`${audioPolicy.allowAudio ? 'space' : 'personal'}:${bg.youtubeId}`}
+                  ref={ytIframeRef}
+                  src={buildBackgroundEmbedUrl(bg.youtubeId, initialSpaceStartSec)}
                   title={bg.youtubeTitle || 'YouTube Background Video'}
+                  data-audio-scope={audioPolicy.allowAudio ? 'space' : 'personal-muted'}
                   className="pointer-events-none border-0"
+                  onLoad={() => {
+                    syncYouTubeAudio();
+                    try {
+                      ytIframeRef.current?.contentWindow?.postMessage(
+                        JSON.stringify({ event: 'listening', id: 'peakus-bg' }),
+                        '*'
+                      );
+                    } catch {}
+                    syncSpacePlaybackPosition();
+                    setTimeout(() => {
+                      syncYouTubeAudio();
+                      try {
+                        ytIframeRef.current?.contentWindow?.postMessage(
+                          JSON.stringify({ event: 'listening', id: 'peakus-bg' }),
+                          '*'
+                        );
+                      } catch {}
+                      syncSpacePlaybackPosition();
+                    }, 750);
+                  }}
                   style={{
                     width: '100vw',
                     height: '56.25vw',
@@ -356,7 +536,7 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
                   onError={() => {
                     console.warn('Uploaded video failed to play');
                     if (onErrorToast) onErrorToast('Could not play uploaded video file.');
-                    if (onUpdateModeBg) onUpdateModeBg(mode, clone(DEFAULTS.modes[mode].bg));
+                    if (onUpdateModeBg) onUpdateModeBg(mode, clone(((DEFAULTS.modes as any)[mode] || DEFAULTS.modes.focus).bg));
                   }}
                 />
               </div>
@@ -385,7 +565,7 @@ export const Background: React.FC<BackgroundProps> = ({ settings, onUpdateModeBg
                   onError={() => {
                     console.warn('Direct video URL failed to play:', bg.videoUrl);
                     if (onErrorToast) onErrorToast('Could not play video link. Reverted to scenic background.');
-                    if (onUpdateModeBg) onUpdateModeBg(mode, clone(DEFAULTS.modes[mode].bg));
+                    if (onUpdateModeBg) onUpdateModeBg(mode, clone(((DEFAULTS.modes as any)[mode] || DEFAULTS.modes.focus).bg));
                   }}
                 />
               </div>

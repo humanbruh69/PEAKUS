@@ -12,7 +12,6 @@ import {
   kickRoomMember,
   toggleMuteRoomMember,
   updateRoomSettings,
-  scheduleRoomSprint,
   sendRoomMessage,
   sendRoomNudge,
   updateMemberPresence,
@@ -21,16 +20,30 @@ import {
   subscribeToRoomMessages,
   normalizeRoomCode,
   generateRoomCode,
+  type RoomMemberProfileSnapshot,
 } from '../lib/studyRooms';
 import {
   buildRoomInviteUrl,
   sortMembersLeaderboard,
   computeRoomTotalFocusMs,
-  formatSprintCountdown,
+  formatCompactTimer,
+  computeMemberLiveCountdown,
+  computeRoomAccountabilitySummary,
 } from '../lib/roomEngine';
+import { getLevelTier } from '../lib/levelEngine';
+import {
+  getTierVisualStyle,
+  loadLocalProfileMeta,
+  saveLocalProfileMeta,
+  sanitizeAvatarPhotoUrl,
+  type PublicProfile,
+} from '../lib/profileEngine';
+import { fetchPublicProfile, syncMyPublicProfile } from '../lib/userProfileSync';
+import { UserProfileModal } from './UserProfileModal';
 import { TimerState, Task } from '../types';
 import { fmtDur } from '../lib/utils';
 import { auth } from '../lib/firebase';
+import { LevelBadge } from './LevelBadge';
 
 export interface StudyRoomPanelProps {
   timerState: TimerState;
@@ -60,6 +73,11 @@ export interface StudyRoomPanelProps {
   ownTaskText?: string;
   ownTaskDone?: boolean;
   onUpdateOwnTask?: (title: string, done: boolean) => void;
+  roomChatWindowOpen?: boolean;
+  onPopoutChatWindow?: () => void;
+  userLevel?: number;
+  profileSnapshot?: RoomMemberProfileSnapshot;
+  onUpdateSettingsName?: (name: string) => void;
 }
 
 interface StudyRoomModalProps extends Omit<StudyRoomPanelProps, 'embedded' | 'onClose'> {
@@ -99,10 +117,14 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   onActiveTabChange,
   onMarkChatRead,
   isHardcoreMode = false,
-  onEnableHardcoreMode,
   ownTaskText,
   ownTaskDone = false,
   onUpdateOwnTask,
+  roomChatWindowOpen = false,
+  onPopoutChatWindow,
+  userLevel = 1,
+  profileSnapshot,
+  onUpdateSettingsName,
 }) => {
   // Lobby state
   const [lobbyTab, setLobbyTab] = useState<'join' | 'create'>(
@@ -117,7 +139,6 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   const [newSharedGoalTitle, setNewSharedGoalTitle] = useState('');
   const [newSharedGoalHours, setNewSharedGoalHours] = useState<number>(4);
   const [newMaxMembers, setNewMaxMembers] = useState<number>(12);
-  const [newGroupHardcore, setNewGroupHardcore] = useState<boolean>(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Sync incoming invite code into join form
@@ -143,14 +164,19 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   const [goalHoursDraft, setGoalHoursDraft] = useState(4);
   const [taskDraft, setTaskDraft] = useState(ownTaskText ?? activeTask?.title ?? '');
   const [nudgedUids, setNudgedUids] = useState<Record<string, number>>({});
-  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [selectedProfileModal, setSelectedProfileModal] = useState<{
+    member: RoomMember;
+    profile: PublicProfile;
+  } | null>(null);
+  const [savingFlexProfile, setSavingFlexProfile] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
-  const currentUid = auth.currentUser?.uid;
 
   const room = managedExternally ? (roomProp ?? null) : localRoom;
   const members = managedExternally ? (membersProp ?? []) : localMembers;
   const messages = managedExternally ? (messagesProp ?? []) : localMessages;
+  const currentUid = auth.currentUser?.uid || (room?.code === 'PEAK99' ? 'local-preview-you' : undefined);
 
   useEffect(() => {
     setTaskDraft(ownTaskText ?? activeTask?.title ?? '');
@@ -189,13 +215,6 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
     };
   }, [managedExternally, currentRoomCode, onToast, onLeftRoom]);
 
-  // Update sprint countdown clock while active
-  useEffect(() => {
-    if (!room?.sprintStartAt) return;
-    const interval = setInterval(() => setNowTick(Date.now()), 500);
-    return () => clearInterval(interval);
-  }, [room?.sprintStartAt]);
-
   // Sync tab selection to App for unread tracking
   const selectTab = (tab: 'members' | 'chat') => {
     setActiveTab(tab);
@@ -213,15 +232,178 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
     }
   }, [messages, activeTab, onMarkChatRead]);
 
+  // Local 1s display ticker only while viewing Study Hall (zero Firestore writes)
+  useEffect(() => {
+    if (!room || activeTab !== 'members') return;
+    setNowTick(Date.now());
+    const interval = setInterval(() => setNowTick(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [room?.code, activeTab]);
+
   const isHost = !!room && room.hostId === currentUid;
   const isMutedInRoom = !!(currentUid && room?.mutedUserIds?.includes(currentUid));
-  const sprintState = formatSprintCountdown(room?.sprintStartAt, nowTick);
 
   const displayedMembers = useMemo(() => {
     return leaderboardSort ? sortMembersLeaderboard(members) : members;
   }, [members, leaderboardSort]);
 
   const totalRoomFocusMs = useMemo(() => computeRoomTotalFocusMs(members), [members]);
+  const accountabilitySummary = useMemo(
+    () => computeRoomAccountabilitySummary(members, nowTick),
+    [members, nowTick]
+  );
+
+  const buildMemberFallbackProfile = (m: RoomMember): PublicProfile => {
+    const isSelf = m.userId === currentUid;
+    const localMeta = isSelf ? loadLocalProfileMeta() : null;
+    const lvl = m.level ?? (isSelf ? userLevel : 1);
+    const highest = Math.max(
+      lvl,
+      m.highestLevel ?? (isSelf ? profileSnapshot?.highestLevel ?? localMeta?.highestLevel ?? lvl : lvl)
+    );
+    return {
+      userId: m.userId,
+      displayName: m.displayName,
+      bio: m.bio || (isSelf ? profileSnapshot?.bio ?? localMeta?.bio ?? '' : ''),
+      avatarEmoji: m.avatarEmoji || (isSelf ? profileSnapshot?.avatarEmoji ?? localMeta?.avatarEmoji ?? '' : ''),
+      avatarPhotoUrl: sanitizeAvatarPhotoUrl(
+        m.avatarPhotoUrl || (isSelf ? profileSnapshot?.avatarPhotoUrl ?? localMeta?.avatarPhotoUrl ?? '' : '')
+      ),
+      level: lvl,
+      highestLevel: highest,
+      rawFocusHours:
+        typeof m.totalFocusHours === 'number'
+          ? m.totalFocusHours
+          : isSelf && typeof profileSnapshot?.totalFocusHours === 'number'
+          ? profileSnapshot.totalFocusHours
+          : Math.round(((m.todayFocusMs || 0) / 3600000) * 10) / 10,
+      hardcorePercent:
+        typeof m.hardcorePercent === 'number'
+          ? m.hardcorePercent
+          : isSelf && typeof profileSnapshot?.hardcorePercent === 'number'
+          ? profileSnapshot.hardcorePercent
+          : m.hardcoreMode
+          ? 100
+          : 0,
+      streakDays:
+        typeof m.streakDays === 'number'
+          ? m.streakDays
+          : isSelf && typeof profileSnapshot?.streakDays === 'number'
+          ? profileSnapshot.streakDays
+          : 0,
+      sessionsCount: 0,
+      updatedAt: m.lastActive || Date.now(),
+    };
+  };
+
+  const handleOpenMemberProfile = async (m: RoomMember) => {
+    const fallback = buildMemberFallbackProfile(m);
+    setSelectedProfileModal({ member: m, profile: fallback });
+
+    if (auth.currentUser && m.userId && !m.userId.startsWith('demo-') && !m.userId.startsWith('local-')) {
+      const remote = await fetchPublicProfile(m.userId);
+      if (remote) {
+        setSelectedProfileModal(prev =>
+          prev && prev.member.userId === m.userId
+            ? {
+                member: m,
+                profile: {
+                  ...remote,
+                  level: Math.max(remote.level, m.level ?? remote.level),
+                  highestLevel: Math.max(remote.highestLevel, m.highestLevel ?? remote.highestLevel),
+                },
+              }
+            : prev
+        );
+      }
+    }
+  };
+
+  const handleSaveSelfModalProfile = async (patch: {
+    displayName: string;
+    bio: string;
+    avatarEmoji: string;
+    avatarPhotoUrl: string;
+  }) => {
+    setSavingFlexProfile(true);
+    try {
+      const prevMeta = loadLocalProfileMeta();
+      const nextMeta = {
+        bio: patch.bio,
+        avatarEmoji: patch.avatarEmoji,
+        avatarPhotoUrl: patch.avatarPhotoUrl,
+        highestLevel: Math.max(prevMeta.highestLevel, userLevel),
+      };
+      saveLocalProfileMeta(nextMeta);
+      if (onUpdateSettingsName && patch.displayName) {
+        onUpdateSettingsName(patch.displayName);
+      }
+
+      setSelectedProfileModal(prev =>
+        prev
+          ? {
+              ...prev,
+              profile: {
+                ...prev.profile,
+                displayName: patch.displayName,
+                bio: patch.bio,
+                avatarEmoji: patch.avatarEmoji,
+                avatarPhotoUrl: patch.avatarPhotoUrl,
+              },
+            }
+          : prev
+      );
+
+      if (auth.currentUser) {
+        await syncMyPublicProfile({
+          displayName: patch.displayName,
+          bio: patch.bio,
+          avatarEmoji: patch.avatarEmoji,
+          avatarPhotoUrl: patch.avatarPhotoUrl,
+          level: userLevel,
+          highestLevel: nextMeta.highestLevel,
+          rawFocusHours: profileSnapshot?.totalFocusHours ?? 0,
+          hardcorePercent: profileSnapshot?.hardcorePercent ?? 0,
+          streakDays: profileSnapshot?.streakDays ?? 0,
+          sessionsCount: 0,
+        }).catch(() => {});
+        if (room?.code) {
+          const snapRemaining =
+            timerState.status === 'running' && timerState.targetEndTime
+              ? Math.max(0, timerState.targetEndTime - Date.now())
+              : timerState.remainingMs;
+          await updateMemberPresence(
+            room.code,
+            timerState.status === 'running'
+              ? timerState.phase === 'focus'
+                ? 'focusing'
+                : 'break'
+              : 'idle',
+            undefined,
+            todayFocusMs,
+            isHardcoreMode,
+            ownTaskDone,
+            userLevel,
+            {
+              ...profileSnapshot,
+              bio: patch.bio,
+              avatarEmoji: patch.avatarEmoji,
+              avatarPhotoUrl: patch.avatarPhotoUrl,
+              highestLevel: nextMeta.highestLevel,
+            },
+            {
+              phase: timerState.phase,
+              remainingMs: snapRemaining,
+              targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+            }
+          ).catch(() => {});
+        }
+      }
+      onToast('Flex Card updated!');
+    } finally {
+      setSavingFlexProfile(false);
+    }
+  };
 
   // Handle Create Room
   const handleCreate = async (e: React.FormEvent) => {
@@ -245,9 +427,10 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
         {
           sharedGoalTitle: newSharedGoalTitle.trim(),
           sharedGoalTargetMs: goalTargetMs,
-          groupHardcore: newGroupHardcore,
           maxMembers: newMaxMembers,
           hardcoreMode: isHardcoreMode,
+          level: userLevel,
+          profile: profileSnapshot,
         }
       );
       onJoinedRoom(created.code);
@@ -278,12 +461,23 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
           : 'idle';
       const taskTitle = activeTask ? activeTask.title : undefined;
 
+      const snapRemaining =
+        timerState.status === 'running' && timerState.targetEndTime
+          ? Math.max(0, timerState.targetEndTime - Date.now())
+          : timerState.remainingMs;
       const { room: joined } = await joinStudyRoom(
         clean,
         currentStatus,
         taskTitle,
         todayFocusMs,
-        isHardcoreMode
+        isHardcoreMode,
+        userLevel,
+        profileSnapshot,
+        {
+          phase: timerState.phase,
+          remainingMs: snapRemaining,
+          targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+        }
       );
       onJoinedRoom(joined.code);
       onToast(`Joined "${joined.name}"! Focusing with friends 🔥`);
@@ -397,25 +591,39 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             ? 'focusing'
             : 'break'
           : 'idle';
+      const snapRemaining =
+        timerState.status === 'running' && timerState.targetEndTime
+          ? Math.max(0, timerState.targetEndTime - Date.now())
+          : timerState.remainingMs;
       await updateMemberPresence(
         room.code,
         currentStatus,
         trimmed,
         todayFocusMs,
         isHardcoreMode,
-        targetDone
+        targetDone,
+        userLevel,
+        profileSnapshot,
+        {
+          phase: timerState.phase,
+          remainingMs: snapRemaining,
+          targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+        }
       );
     }
     onToast(targetDone ? 'Marked focus goal done ✓' : 'Updated visible room task');
   };
 
-  const handleNudgeMember = async (member: RoomMember) => {
+  const handleNudgeMember = async (
+    member: RoomMember,
+    reason: 'idle' | 'break-overtime' = 'idle'
+  ) => {
     if (!room || isMutedInRoom) return;
     const lastNudged = nudgedUids[member.userId] || 0;
     if (Date.now() - lastNudged < 15000) return;
     setNudgedUids(prev => ({ ...prev, [member.userId]: Date.now() }));
     try {
-      await sendRoomNudge(room.code, member.displayName);
+      await sendRoomNudge(room.code, member.displayName, reason);
       onToast(`Nudged ${member.displayName} 👋`);
     } catch {
       onToast('Could not send nudge', 'err');
@@ -448,53 +656,48 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
       onClick={e => e.stopPropagation()}
     >
       {/* Header */}
-      <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-white/[0.02] gap-2">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-[var(--accent)]/30 to-[var(--accent)]/10 border border-[var(--accent)]/40 flex items-center justify-center shrink-0">
-            <Icon name="users" className="w-5 h-5 text-[var(--accent)]" />
+      <div className="shrink-0 flex flex-wrap items-center justify-between px-3.5 sm:px-5 py-3 sm:py-4 border-b border-white/10 bg-white/[0.02] gap-2.5">
+        <div className="flex items-center gap-2.5 sm:gap-3 min-w-[180px] flex-1">
+          <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-[var(--accent)]/30 to-[var(--accent)]/10 border border-[var(--accent)]/40 flex items-center justify-center shrink-0">
+            <Icon name="users" className="w-4 h-4 sm:w-5 sm:h-5 text-[var(--accent)]" />
           </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base font-bold text-white truncate">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap">
+              <h2 className="text-sm sm:text-base font-bold text-white truncate max-w-full">
                 {room ? room.name : 'Study Rooms'}
               </h2>
-              <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/40 uppercase">
+              <span className="px-1.5 py-0.5 rounded text-[9px] font-extrabold tracking-wider bg-amber-500/20 text-amber-300 border border-amber-500/40 uppercase shrink-0">
                 ALPHA
               </span>
               {room && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-semibold bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 shrink-0">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
                   LIVE
                 </span>
               )}
               {room?.locked && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 shrink-0">
                   <Icon name="lock" className="w-3 h-3" />
                   LOCKED
                 </span>
               )}
-              {room?.groupHardcore && (
-                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/35">
-                  🔥 HARDCORE
-                </span>
-              )}
             </div>
-            <p className="text-xs text-white/50 truncate">
+            <p className="text-[11px] sm:text-xs text-white/50 truncate">
               {room
                 ? `${members.length}/${room.maxMembers || 12} focusing • ${
                     room.timerMode === 'synced' ? 'Synced Clock' : 'Independent Pace'
                   }`
-                : 'Study together with drift-free synced timers, goals & live chat.'}
+                : 'Study together with drift-free synced timers, spaces & live chat.'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
           {room && onToggleChatMuted && (
             <button
               type="button"
               onClick={onToggleChatMuted}
-              className={`p-2 rounded-lg border transition-colors ${
+              className={`p-1.5 sm:p-2 rounded-lg border transition-colors ${
                 chatMuted
                   ? 'text-amber-300 bg-amber-500/15 border-amber-500/30'
                   : 'text-white/60 hover:text-white bg-white/5 border-white/10'
@@ -509,7 +712,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             <button
               type="button"
               onClick={handleCloseRoom}
-              className={`px-2.5 py-1.5 text-xs font-semibold rounded-lg border transition-all ${
+              className={`px-2 sm:px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold rounded-lg border transition-all whitespace-nowrap ${
                 confirmCloseRoom
                   ? 'text-white bg-rose-600 border-rose-500'
                   : 'text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border-rose-500/25'
@@ -523,7 +726,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             <button
               type="button"
               onClick={handleLeave}
-              className="px-2.5 py-1.5 text-xs font-semibold rounded-lg text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 transition-all flex items-center gap-1.5"
+              className="px-2 sm:px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold rounded-lg text-rose-300 bg-rose-500/10 hover:bg-rose-500/20 border border-rose-500/20 transition-all flex items-center gap-1 whitespace-nowrap"
               title="Leave room"
             >
               <Icon name="door" className="w-3.5 h-3.5" />
@@ -534,7 +737,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="p-2 text-white/50 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
+              className="p-1.5 sm:p-2 text-white/50 hover:text-white rounded-lg hover:bg-white/10 transition-colors"
               aria-label="Close"
             >
               <Icon name="x" className="w-4 h-4" />
@@ -550,7 +753,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 flex items-start gap-2.5 text-xs text-amber-200">
             <span className="text-amber-400 font-bold shrink-0 text-sm leading-none mt-0.5">⚡</span>
             <div className="leading-relaxed">
-              Invite friends with a 6-character code or 1-click link, set a collective goal, and launch synchronized 60s sprints.
+              Invite friends with a 6-character code or 1-click link, track a shared goal, and sync YouTube study spaces.
             </div>
           </div>
 
@@ -751,18 +954,6 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     </select>
                   </div>
                 </div>
-
-                <label className="flex items-center gap-2.5 text-xs text-white/80 cursor-pointer select-none">
-                  <input
-                    type="checkbox"
-                    checked={newGroupHardcore}
-                    onChange={e => setNewGroupHardcore(e.target.checked)}
-                    className="w-4 h-4 accent-rose-500 rounded"
-                  />
-                  <span>
-                    <strong className="text-rose-300">Group Hardcore Mode</strong> — Challenge members to lock into 4 consecutive sessions
-                  </span>
-                </label>
               </div>
 
               <button
@@ -786,7 +977,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
         /* ================= ACTIVE ROOM (MEMBERS & CHAT) ================= */
         <div className="flex flex-col flex-1 min-h-0">
           {/* Room Subheader with Code, Invite Link & Tabs */}
-          <div className="px-4 sm:px-5 py-2.5 bg-white/[0.03] border-b border-white/10 flex items-center justify-between gap-2 flex-wrap">
+          <div className="shrink-0 px-4 sm:px-5 py-2.5 bg-white/[0.03] border-b border-white/10 flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
               <button
                 type="button"
@@ -810,11 +1001,13 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
               </button>
             </div>
 
-            <div className="flex p-0.5 bg-black/40 rounded-lg border border-white/10">
+            <div className="flex p-0.5 bg-black/40 rounded-lg border border-white/10 flex-wrap">
               <button
                 type="button"
                 onClick={() => selectTab('members')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md transition-all flex items-center gap-1.5 ${
+                aria-pressed={activeTab === 'members'}
+                data-testid="roomTabMembers"
+                className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors duration-100 flex items-center gap-1.5 ${
                   activeTab === 'members'
                     ? 'bg-[var(--accent)] text-white shadow'
                     : 'text-white/60 hover:text-white'
@@ -826,7 +1019,9 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
               <button
                 type="button"
                 onClick={() => selectTab('chat')}
-                className={`px-3 py-1 text-xs font-semibold rounded-md transition-all flex items-center gap-1.5 ${
+                aria-pressed={activeTab === 'chat'}
+                data-testid="roomTabChat"
+                className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors duration-100 flex items-center gap-1.5 ${
                   activeTab === 'chat'
                     ? 'bg-[var(--accent)] text-white shadow'
                     : 'text-white/60 hover:text-white'
@@ -840,48 +1035,30 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   </span>
                 )}
               </button>
+              {onPopoutChatWindow && (
+                <button
+                  type="button"
+                  onClick={onPopoutChatWindow}
+                  data-testid="btnPopoutRoomChat"
+                  className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-all flex items-center gap-1.5 ${
+                    roomChatWindowOpen
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                      : 'text-white/75 hover:text-white hover:bg-white/10'
+                  }`}
+                  title="Open room chat as a small floating window"
+                >
+                  <Icon name="expand" className="w-3 h-3" />
+                  <span>{roomChatWindowOpen ? 'Chat Floating' : 'Small Window'}</span>
+                </button>
+              )}
             </div>
           </div>
 
           {/* Tab 1: Study Hall */}
           {activeTab === 'members' && (
             <div className="p-4 sm:p-5 flex flex-col gap-3.5 overflow-y-auto flex-1">
-              {/* 60s Sprint Countdown Banner */}
-              {sprintState.active && (
-                <div className="p-3 rounded-xl bg-gradient-to-r from-[var(--accent)]/25 to-emerald-500/15 border border-[var(--accent)]/50 flex items-center justify-between text-xs">
-                  <div className="flex items-center gap-2 font-semibold text-white">
-                    <span>🚀</span>
-                    <span>Synchronized Sprint starting in</span>
-                  </div>
-                  <span className="font-mono font-extrabold text-sm text-emerald-300">
-                    {sprintState.secondsLeft}s
-                  </span>
-                </div>
-              )}
-
-              {/* Group Hardcore Banner */}
-              {room.groupHardcore && (
-                <div className="p-3 rounded-xl bg-rose-500/12 border border-rose-500/35 flex items-center justify-between gap-2 text-xs flex-wrap">
-                  <div className="text-rose-200">
-                    <strong className="text-rose-300">🔥 Group Hardcore Active:</strong>{' '}
-                    {isHardcoreMode
-                      ? 'You are locked in for 4 consecutive sessions.'
-                      : 'Host challenged the room to a 4-session Hardcore lock-in.'}
-                  </div>
-                  {!isHardcoreMode && onEnableHardcoreMode && (
-                    <button
-                      type="button"
-                      onClick={onEnableHardcoreMode}
-                      className="px-2.5 py-1 rounded-lg bg-rose-500 hover:bg-rose-600 text-white font-bold text-[11px] transition-colors"
-                    >
-                      Join Hardcore
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* Shared Room Goal Card */}
-              {(room.sharedGoalTitle || (room.sharedGoalTargetMs ?? 0) > 0 || isHost) && (
+              {/* Shared Room Goal Card (shown when set or editing) */}
+              {(room.sharedGoalTitle || (room.sharedGoalTargetMs ?? 0) > 0 || editingGoal) && (
                 <div className="p-3.5 rounded-xl bg-white/[0.03] border border-white/10 flex flex-col gap-2">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -908,7 +1085,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                           }}
                           className="text-[11px] text-[var(--accent-text)] hover:underline font-semibold"
                         >
-                          {editingGoal ? 'Cancel' : room.sharedGoalTitle ? 'Edit' : '+ Set Goal'}
+                          {editingGoal ? 'Cancel' : 'Edit'}
                         </button>
                       )}
                     </div>
@@ -967,14 +1144,20 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     <span>Host Controls</span>
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <button
-                      type="button"
-                      disabled={sprintState.active}
-                      onClick={() => scheduleRoomSprint(room.code, 60)}
-                      className="px-2.5 py-1 rounded-lg bg-[var(--accent)] hover:brightness-110 text-white font-semibold disabled:opacity-50"
-                    >
-                      {sprintState.active ? `Sprint (${sprintState.secondsLeft}s)` : '🚀 Start Sprint (60s)'}
-                    </button>
+                    {!room.sharedGoalTitle && !(room.sharedGoalTargetMs && room.sharedGoalTargetMs > 0) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setGoalTitleDraft('');
+                          setGoalHoursDraft(4);
+                          setEditingGoal(prev => !prev);
+                        }}
+                        className="px-2.5 py-1 rounded-lg border bg-white/5 border-white/15 text-white/85 hover:bg-white/10 font-semibold flex items-center gap-1"
+                      >
+                        <Icon name="target" className="w-3 h-3 text-[var(--accent-text)]" />
+                        <span>{editingGoal ? 'Cancel Goal' : '+ Goal'}</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => updateRoomSettings(room.code, { locked: !room.locked })}
@@ -986,17 +1169,6 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     >
                       <Icon name="lock" className="w-3 h-3" />
                       {room.locked ? 'Unlock' : 'Lock'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => updateRoomSettings(room.code, { groupHardcore: !room.groupHardcore })}
-                      className={`px-2.5 py-1 rounded-lg border font-semibold ${
-                        room.groupHardcore
-                          ? 'bg-rose-500/20 border-rose-500/40 text-rose-200'
-                          : 'bg-white/5 border-white/15 text-white/80 hover:bg-white/10'
-                      }`}
-                    >
-                      🔥 Hardcore {room.groupHardcore ? 'ON' : 'OFF'}
                     </button>
                     <select
                       aria-label="Maximum members"
@@ -1051,11 +1223,59 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                 </button>
               </form>
 
+              {/* Live Focus Accountability Strip */}
+              <div
+                data-testid="roomAccountabilityStrip"
+                className="p-3 rounded-xl bg-white/[0.025] border border-white/10 flex flex-col gap-2"
+              >
+                <div className="flex items-center justify-between gap-2 flex-wrap text-xs">
+                  <div className="flex items-center gap-3 flex-wrap text-white/80">
+                    <span className="font-semibold text-amber-300 tabular-nums">
+                      🔥 {accountabilitySummary.focusingCount} focusing
+                    </span>
+                    <span className="text-white/25" aria-hidden="true">·</span>
+                    <span className="font-medium text-sky-300 tabular-nums">
+                      ☕ {accountabilitySummary.breakCount} break
+                    </span>
+                    {accountabilitySummary.overtimeBreakCount > 0 && (
+                      <>
+                        <span className="text-white/25" aria-hidden="true">·</span>
+                        <span className="font-semibold text-rose-300 tabular-nums">
+                          {accountabilitySummary.overtimeBreakCount} overtime
+                        </span>
+                      </>
+                    )}
+                    {accountabilitySummary.idleCount > 0 && (
+                      <>
+                        <span className="text-white/25" aria-hidden="true">·</span>
+                        <span className="text-white/55 tabular-nums">
+                          ⏳ {accountabilitySummary.idleCount} idle
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums font-semibold text-emerald-300">
+                    {accountabilitySummary.activeFocusRatioPct}% locked in
+                  </span>
+                </div>
+                <div className="w-full h-1 rounded-full bg-white/10 overflow-hidden">
+                  <div
+                    className="h-full bg-emerald-400 transition-all duration-300"
+                    style={{ width: `${accountabilitySummary.activeFocusRatioPct}%` }}
+                  />
+                </div>
+              </div>
+
               {/* Members Header + Leaderboard Toggle */}
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-white/50 uppercase tracking-wider">
-                  Study Partners ({members.length})
-                </span>
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-semibold text-white/50 uppercase tracking-wider">
+                    Study Partners ({members.length})
+                  </span>
+                  <span className="hidden sm:inline text-[10.5px] text-white/35">
+                    · Tap card to inspect
+                  </span>
+                </div>
                 <button
                   type="button"
                   onClick={() => setLeaderboardSort(prev => !prev)}
@@ -1074,8 +1294,33 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   const isYou = m.userId === currentUid;
                   const isFocusing = m.status === 'focusing';
                   const isBreak = m.status === 'break';
+                  const liveCountdown = computeMemberLiveCountdown(
+                    isYou && m.timerTargetEndAt === undefined
+                      ? {
+                          status: isFocusing ? 'focusing' : isBreak ? 'break' : 'idle',
+                          timerPhase: timerState.phase,
+                          timerRemainingMs: timerState.remainingMs,
+                          timerTargetEndAt:
+                            timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+                        }
+                      : m,
+                    nowTick
+                  );
+                  const isOvertimeBreak =
+                    isBreak &&
+                    Boolean(
+                      liveCountdown?.isBreakOvertime ||
+                        (liveCountdown && liveCountdown.remainingMs > 25 * 60000)
+                    );
                   const memberMuted = !!room.mutedUserIds?.includes(m.userId);
-                  const recentlyNudged = Date.now() - (nudgedUids[m.userId] || 0) < 15000;
+                  const recentlyNudged = nowTick - (nudgedUids[m.userId] || 0) < 15000;
+                  const memberLevel = m.level ?? (isYou ? userLevel : 1);
+                  const tierVisual = getTierVisualStyle(getLevelTier(memberLevel).key);
+                  const memberEmoji =
+                    m.avatarEmoji || (isYou ? profileSnapshot?.avatarEmoji : undefined);
+                  const memberPhoto = sanitizeAvatarPhotoUrl(
+                    m.avatarPhotoUrl || (isYou ? profileSnapshot?.avatarPhotoUrl : undefined)
+                  );
                   const rankMedal = leaderboardSort
                     ? idx === 0
                       ? '🥇'
@@ -1091,24 +1336,40 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                       key={m.userId}
                       className={`p-3.5 rounded-xl border flex flex-col gap-2.5 transition-all ${
                         isYou
-                          ? 'bg-white/[0.06] border-[var(--accent)]/50'
-                          : 'bg-white/[0.02] border-white/10 hover:border-white/20'
+                          ? 'bg-white/[0.06] border-[var(--accent)]/50 hover:border-[var(--accent)]/75'
+                          : 'bg-white/[0.02] border-white/10 hover:border-white/25 hover:bg-white/[0.04]'
                       }`}
                     >
-                      <div className="flex items-start gap-3">
-                        {/* Avatar */}
+                      <button
+                        type="button"
+                        onClick={() => void handleOpenMemberProfile(m)}
+                        data-testid={`memberCard-${m.userId}`}
+                        aria-label={`View ${m.displayName}'s Season 1 Flex Card`}
+                        className="flex items-start gap-3 text-left w-full group focus:outline-none"
+                      >
+                        {/* Tier-Ringed Avatar */}
                         <div
-                          className={`w-10 h-10 rounded-full flex items-center justify-center font-bold text-sm shrink-0 relative ${
-                            isFocusing
-                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                              : isBreak
-                              ? 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                              : 'bg-white/10 text-white/80 border border-white/20'
-                          }`}
+                          className="w-10 h-10 rounded-full p-[2px] shrink-0 relative transition-transform group-hover:scale-105"
+                          style={{
+                            background: tierVisual.ringGradient,
+                            boxShadow: `0 0 12px ${tierVisual.glowColor}`,
+                          }}
                         >
-                          {m.displayName.slice(0, 2).toUpperCase()}
+                          <div className="w-full h-full rounded-full bg-[#14151c] flex items-center justify-center font-bold text-sm text-white overflow-hidden">
+                            {memberPhoto ? (
+                              <img
+                                src={memberPhoto}
+                                alt={`${m.displayName} avatar`}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : memberEmoji ? (
+                              <span className="text-base leading-none">{memberEmoji}</span>
+                            ) : (
+                              m.displayName.slice(0, 2).toUpperCase()
+                            )}
+                          </div>
                           <span
-                            className={`absolute bottom-0 right-0 w-3 h-3 rounded-full border-2 border-[#14151c] ${
+                            className={`absolute -bottom-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-[#14151c] ${
                               isFocusing
                                 ? 'bg-amber-400'
                                 : isBreak
@@ -1126,9 +1387,14 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                                 {rankMedal}
                               </span>
                             )}
-                            <span className="font-semibold text-sm text-white truncate">
+                            <span className="font-semibold text-sm text-white truncate group-hover:text-[var(--accent-text)] transition-colors">
                               {m.displayName}
                             </span>
+                            <LevelBadge
+                              level={memberLevel}
+                              size="xs"
+                              showTier
+                            />
                             {isYou && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-white/70">
                                 You
@@ -1152,22 +1418,36 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                             )}
                           </div>
 
-                          <div className="flex items-center gap-2 mt-1 text-xs">
+                          <div className="flex items-center gap-1.5 mt-1 text-xs flex-wrap">
                             <span
-                              className={`inline-flex items-center gap-1 text-[11px] font-medium ${
+                              className={`inline-flex items-center gap-1 text-[11px] font-medium tabular-nums ${
                                 isFocusing
                                   ? 'text-amber-400'
+                                  : isOvertimeBreak
+                                  ? 'text-rose-300'
                                   : isBreak
                                   ? 'text-sky-400'
                                   : 'text-white/50'
                               }`}
                             >
-                              {isFocusing && '🔥 Deep Focus'}
-                              {isBreak && '☕ On Break'}
-                              {!isFocusing && !isBreak && '⏳ Ready'}
+                              {isFocusing &&
+                                (liveCountdown
+                                  ? `🔥 Focus · ${formatCompactTimer(liveCountdown.remainingMs)}`
+                                  : '🔥 Deep Focus')}
+                              {isBreak &&
+                                (liveCountdown?.isBreakOvertime
+                                  ? `☕ Break overtime +${formatCompactTimer(liveCountdown.overtimeMs)}`
+                                  : liveCountdown
+                                  ? `☕ Break · ${formatCompactTimer(liveCountdown.remainingMs)}`
+                                  : '☕ On Break')}
+                              {!isFocusing &&
+                                !isBreak &&
+                                (liveCountdown
+                                  ? `⏳ Paused · ${formatCompactTimer(liveCountdown.remainingMs)}`
+                                  : '⏳ Ready')}
                             </span>
                             <span className="text-white/20">•</span>
-                            <span className="text-[11px] text-white/60">
+                            <span className="text-[11px] text-white/60 tabular-nums">
                               {m.todayFocusMs > 0 ? `${fmtDur(m.todayFocusMs)} today` : 'Just joined'}
                             </span>
                           </div>
@@ -1185,19 +1465,29 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                             </div>
                           )}
                         </div>
-                      </div>
+                      </button>
 
                       {/* Member Actions (Nudge / Host Controls) */}
-                      {!isYou && (m.status === 'idle' || isHost) && (
+                      {!isYou && (m.status === 'idle' || isOvertimeBreak || isHost) && (
                         <div className="flex items-center gap-1.5 flex-wrap pt-1 border-t border-white/5">
-                          {m.status === 'idle' && !isMutedInRoom && (
+                          {(m.status === 'idle' || isOvertimeBreak) && !isMutedInRoom && (
                             <button
                               type="button"
                               disabled={recentlyNudged}
-                              onClick={() => void handleNudgeMember(m)}
+                              data-testid={`nudgeMember-${m.userId}`}
+                              onClick={() =>
+                                void handleNudgeMember(
+                                  m,
+                                  isOvertimeBreak ? 'break-overtime' : 'idle'
+                                )
+                              }
                               className="px-2 py-1 rounded-md text-[11px] font-semibold bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 border border-amber-500/30 disabled:opacity-40 transition-colors"
                             >
-                              {recentlyNudged ? 'Nudged ✓' : '👋 Nudge'}
+                              {recentlyNudged
+                                ? 'Nudged ✓'
+                                : isOvertimeBreak
+                                ? '☕ Nudge Back'
+                                : '👋 Nudge'}
                             </button>
                           )}
                           {isHost && (
@@ -1282,6 +1572,18 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                         ☕ Break-Only {breakOnlyAlerts ? 'ON' : 'OFF'}
                       </button>
                     )}
+                    {onPopoutChatWindow && (
+                      <button
+                        type="button"
+                        onClick={onPopoutChatWindow}
+                        data-testid="btnPopoutRoomChatInline"
+                        className="px-2.5 py-1 rounded-md font-semibold border transition-colors bg-[var(--accent)]/20 border-[var(--accent)]/45 text-white hover:brightness-110 flex items-center gap-1"
+                        title="Detach chat bar as a small draggable window"
+                      >
+                        <Icon name="expand" className="w-3 h-3" />
+                        <span>{roomChatWindowOpen ? 'Focus Window' : 'Pop-out Window'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1299,6 +1601,8 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     const isSystem = msg.type === 'system';
                     const isReaction = msg.type === 'reaction';
                     const isNudge = msg.type === 'nudge';
+                    const senderMember = members.find(m => m.userId === msg.senderId);
+                    const senderLevel = senderMember?.level ?? (isYou ? userLevel : undefined);
 
                     if (isSystem) {
                       return (
@@ -1327,8 +1631,11 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                         key={msg.id}
                         className={`flex flex-col ${isYou ? 'items-end' : 'items-start'}`}
                       >
-                        <div className="flex items-center gap-1 text-[10px] text-white/40 mb-0.5 px-1">
+                        <div className="flex items-center gap-1.5 text-[10px] text-white/40 mb-0.5 px-1">
                           <span>{msg.senderName}</span>
+                          {typeof senderLevel === 'number' && (
+                            <LevelBadge level={senderLevel} size="xs" />
+                          )}
                           <span>•</span>
                           <span>
                             {new Date(msg.createdAt).toLocaleTimeString([], {
@@ -1404,7 +1711,35 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
               </form>
             </div>
           )}
+
         </div>
+      )}
+
+      {/* Member Season 1 Flex Card Modal */}
+      {selectedProfileModal && (
+        <UserProfileModal
+          isOpen
+          profile={selectedProfileModal.profile}
+          isSelf={selectedProfileModal.member.userId === currentUid}
+          editable={selectedProfileModal.member.userId === currentUid}
+          googlePhotoUrl={
+            selectedProfileModal.member.userId === currentUid
+              ? auth.currentUser?.photoURL || undefined
+              : undefined
+          }
+          saving={savingFlexProfile}
+          roomStatusLabel={
+            selectedProfileModal.member.status === 'focusing'
+              ? `🔥 Deep Focus · ${fmtDur(selectedProfileModal.member.todayFocusMs || 0)} today`
+              : selectedProfileModal.member.status === 'break'
+              ? `☕ On Break · ${fmtDur(selectedProfileModal.member.todayFocusMs || 0)} today`
+              : `⏳ Ready · ${fmtDur(selectedProfileModal.member.todayFocusMs || 0)} today`
+          }
+          currentTask={selectedProfileModal.member.currentTask}
+          onSaveProfile={handleSaveSelfModalProfile}
+          onToast={onToast}
+          onClose={() => setSelectedProfileModal(null)}
+        />
       )}
     </div>
   );

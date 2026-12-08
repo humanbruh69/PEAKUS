@@ -33,9 +33,17 @@ import { type PomodoroPreset, saveCustomPreset, applyPresetToSettings } from '..
 import { PeakusMountainLogo } from './PeakusMountainLogo';
 import { CloudAccountSection } from './CloudAccountSection';
 import { StudyRoomPanel } from './StudyRoomModal';
-import type { StudyRoom, RoomMember, RoomMessage } from '../lib/studyRooms';
+import type { StudyRoom, RoomMember, RoomMessage, RoomMemberProfileSnapshot, RoomSpace } from '../lib/studyRooms';
 import { auth } from '../lib/firebase';
 import { computeStats } from '../lib/statsEngine';
+import {
+  computeSeasonLevel,
+  formatHoursCompact,
+  HARDCORE_LEVEL_MULTIPLIER,
+  MAX_SEASON_LEVEL,
+  hoursRequiredForNextLevel,
+} from '../lib/levelEngine';
+import { LevelBadge } from './LevelBadge';
 import {
   TALLY_THEMES,
   getTallyTheme,
@@ -87,6 +95,17 @@ interface SettingsModalProps {
   onUpdateOwnRoomTask?: (title: string, done: boolean) => void;
   onForceSync?: () => Promise<boolean>;
   onRequestQuitHardcore?: () => void;
+  roomChatWindowOpen?: boolean;
+  onPopoutRoomChat?: () => void;
+  userLevel?: number;
+  profileSnapshot?: RoomMemberProfileSnapshot;
+  followRoomSpace?: boolean;
+  onToggleFollowRoomSpace?: () => void;
+  spaceMuted?: boolean;
+  spaceVolume?: number;
+  onToggleSpaceMuted?: () => void;
+  onChangeSpaceVolume?: (vol: number) => void;
+  onSelectRoomSpace?: (space: RoomSpace | null) => Promise<void> | void;
 }
 
 export type SettingsSectionKey =
@@ -149,6 +168,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onUpdateOwnRoomTask,
   onForceSync,
   onRequestQuitHardcore,
+  roomChatWindowOpen = false,
+  onPopoutRoomChat,
+  userLevel,
+  profileSnapshot,
+  followRoomSpace = true,
+  onToggleFollowRoomSpace,
+  spaceMuted = true,
+  spaceVolume = 35,
+  onToggleSpaceMuted,
+  onChangeSpaceVolume,
+  onSelectRoomSpace,
 }) => {
   const [section, setSection] = useState<SectionKey>('themes');
   useEffect(() => {
@@ -301,7 +331,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const currentModeCfg =
     settings.modes[editMode as keyof typeof settings.modes] ||
-    DEFAULTS.modes[editMode as keyof typeof DEFAULTS.modes];
+    (DEFAULTS.modes as any)[editMode] ||
+    DEFAULTS.modes.focus;
 
   const updateSettingField = (path: string, val: any) => {
     const keys = path.replace('@', editMode).split('.');
@@ -366,7 +397,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         ) {
           updateSettingField(
             `modes.@.bg`,
-            clone(DEFAULTS.modes[editMode as keyof typeof DEFAULTS.modes].bg)
+            clone(((DEFAULTS.modes as any)[editMode] || DEFAULTS.modes.focus).bg)
           );
         }
         setCustomUploads(prev => prev.filter(x => x.id !== id));
@@ -2730,7 +2761,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Hardcore Mode Toggle */}
           <div className="row center-y">
             <div className="txt">
-              <b>{t('hardcoreMode', lang)}</b>
+              <b>
+                {t('hardcoreMode', lang)}{' '}
+                <span className="hc-xp-pill">{HARDCORE_LEVEL_MULTIPLIER}× Level Speed</span>
+              </b>
               <span>{t('hardcoreModeDesc', lang)}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
@@ -3183,15 +3217,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
 
                 {/* 4 Custom Emoji Inputs */}
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '10px', maxWidth: '340px', marginBottom: '14px' }}>
+                <div
+                  data-testid="customTallyEmojiGrid"
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(4, minmax(0, 1fr))',
+                    gap: '10px',
+                    width: '100%',
+                    maxWidth: '360px',
+                    marginBottom: '14px',
+                  }}
+                >
                   {[0, 1, 2, 3].map(idx => (
-                    <div key={idx} style={{ textAlign: 'center' }}>
+                    <div key={idx} style={{ textAlign: 'center', minWidth: 0 }}>
                       <div style={{ fontSize: '11px', color: 'var(--muted)', marginBottom: '4px' }}>
                         Session {idx + 1}
                       </div>
                       <input
                         type="text"
                         maxLength={4}
+                        aria-label={`Session ${idx + 1} custom emoji`}
                         value={customEmojiDraft[idx] || ''}
                         onChange={e => {
                           const val = e.target.value.trim();
@@ -3202,6 +3247,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           updateSettingField('timer.tallyTheme', 'custom');
                         }}
                         style={{
+                          width: '100%',
+                          minWidth: 0,
+                          boxSizing: 'border-box',
                           textAlign: 'center',
                           fontSize: '20px',
                           height: '42px',
@@ -3295,6 +3343,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     const allStats = computeStats(sessions, tasks, settings.timer.streakGoal);
     const periodStats = computeStats(filteredSessions, tasks, settings.timer.streakGoal);
+    const seasonLevel = computeSeasonLevel(sessions, settings.timer.streakGoal);
+    const streakAtRisk = allStats.currentStreak > 0 && !allStats.todayGoalMet;
 
     const weeks = heatSpan === '6m' ? 26 : 53;
     const heatCells = allStats.generateHeatmap(weeks).map(cell => (
@@ -3323,6 +3373,87 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             ? 'Refine your workflow with insights into your productivity patterns.'
             : t('statsSubtitle', lang)}
         </p>
+
+        {/* Season 1 Level Card */}
+        <div className="card stats-level-card" data-testid="statsLevelCard">
+          <div className="slc-top">
+            <div className="slc-left">
+              <div className="slc-eyebrow-row">
+                <span className="slc-season-pill">{seasonLevel.seasonLabel} · Cap Lv.{MAX_SEASON_LEVEL}</span>
+                {seasonLevel.streakPenaltyLevels > 0 ? (
+                  <span className="slc-penalty-pill" data-testid="statsStreakPenalty">
+                    ⚠️ Streak Loss -{seasonLevel.streakPenaltyLevels} Lv ({seasonLevel.streakPenaltyLevels}/{seasonLevel.maxPenaltyLevels} max)
+                  </span>
+                ) : streakAtRisk ? (
+                  <span className="slc-risk-pill">
+                    ⏳ Complete {settings.timer.streakGoal}m today to protect your level
+                  </span>
+                ) : (
+                  <span className="slc-safe-pill">🛡️ Streak Safe</span>
+                )}
+              </div>
+              <div className="slc-title-row">
+                <LevelBadge level={seasonLevel.level} size="md" showTier />
+                <span className="slc-cap-text">
+                  of {MAX_SEASON_LEVEL}
+                </span>
+              </div>
+            </div>
+            <div className="slc-right">
+              <div className="slc-pct">{seasonLevel.progressPercent}%</div>
+              <div className="slc-next-txt">
+                {seasonLevel.isMaxLevel
+                  ? 'MAX SEASON RANK'
+                  : `${formatHoursCompact(seasonLevel.hoursRemainingForNext)} to Lv.${seasonLevel.level + 1}`}
+              </div>
+            </div>
+          </div>
+
+          <div className="slc-bar-track" aria-label="Season level progress">
+            <div
+              className="slc-bar-fill"
+              style={{ width: `${seasonLevel.isMaxLevel ? 100 : seasonLevel.progressPercent}%` }}
+            />
+          </div>
+
+          <div className="slc-metrics">
+            <div className="slc-metric">
+              <span className="slc-m-label">Effective Hours</span>
+              <span className="slc-m-val">{formatHoursCompact(seasonLevel.effectiveFocusHours)}</span>
+            </div>
+            <div className="slc-metric">
+              <span className="slc-m-label">Raw Focus</span>
+              <span className="slc-m-val">{formatHoursCompact(seasonLevel.rawFocusHours)}</span>
+            </div>
+            <div className="slc-metric is-hardcore">
+              <span className="slc-m-label">🔥 Hardcore {HARDCORE_LEVEL_MULTIPLIER}×</span>
+              <span className="slc-m-val">+{formatHoursCompact(seasonLevel.hardcoreBonusHours)}</span>
+            </div>
+            <div className={`slc-metric ${seasonLevel.streakPenaltyLevels > 0 ? 'is-penalty' : ''}`}>
+              <span className="slc-m-label">Streak Penalty</span>
+              <span className="slc-m-val">
+                {seasonLevel.streakPenaltyLevels > 0
+                  ? `-${seasonLevel.streakPenaltyLevels} Lv`
+                  : '0 Lv'}
+              </span>
+            </div>
+          </div>
+
+          <div className="slc-foot">
+            <span>
+              Next level requires{' '}
+              <strong>
+                {seasonLevel.isMaxLevel
+                  ? 'Season Cap Reached'
+                  : `${hoursRequiredForNextLevel(seasonLevel.level).toFixed(2)}h`}
+              </strong>{' '}
+              (each level scales steeper up to Lv.{MAX_SEASON_LEVEL})
+            </span>
+            <span className="slc-hardcore-tip">
+              🔥 Hardcore Mode levels you {HARDCORE_LEVEL_MULTIPLIER}× faster · Losing streaks costs up to -{seasonLevel.maxPenaltyLevels} levels
+            </span>
+          </div>
+        </div>
 
         {/* Period Filter Pills (matching reference Image 2) */}
         <div className="stats-periods" role="group" aria-label="Stats time period">
@@ -3399,7 +3530,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Focus Analytics Graph */}
-        <FocusAnalyticsGraph sessions={sessions} settings={settings} lang={lang} />
+        <FocusAnalyticsGraph sessions={sessions} tasks={tasks} settings={settings} lang={lang} />
 
         {/* Heatmap */}
         <div className="card">
@@ -3491,6 +3622,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <span className={`pill ${s.completed ? 'ok' : 'warn'}`}>
                             {s.completed ? 'Complete' : 'Interrupted'}
                           </span>
+                          {s.hardcore && s.completed && (
+                            <span className="pill hc" title="Hardcore 2.5× level hours">
+                              🔥 2.5×
+                            </span>
+                          )}
                         </div>
                         <div className="h-s">
                           {d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', { day: 'numeric', month: 'short' })} •{' '}
@@ -3719,6 +3855,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
+        {/* Open-Source Repository Card */}
+        <div className="card" data-testid="extrasRepoCard">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '6px' }}>
+            <Icon name="github" />
+            <h3 style={{ margin: 0 }}>GitHub Repository</h3>
+          </div>
+          <p className="desc" style={{ marginTop: '4px', marginBottom: '12px' }}>
+            Official open-source codebase for Peakus — browse the architecture, follow new updates, report bugs, star the project, or contribute features and ambient tools.
+          </p>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <a
+              href="https://github.com/humanbruh69/PEAKUS"
+              target="_blank"
+              rel="noopener noreferrer"
+              data-testid="extrasGithubRepoLink"
+              className="btn"
+              style={{ textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '8px' }}
+            >
+              <Icon name="github" />
+              <span>humanbruh69/PEAKUS</span>
+              <Icon name="external" />
+            </a>
+          </div>
+        </div>
+
         <div className="card" data-testid="guiScaleCard">
           <div className="row center-y" style={{ alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
             <div className="txt" style={{ flex: '1 1 220px' }}>
@@ -3862,6 +4023,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <span>Toggle Zen Mode</span>
             <kbd>F</kbd>
             <span>Toggle Fullscreen</span>
+            <kbd>W</kbd>
+            <span>Toggle Weather widget</span>
+            <kbd>Y</kbd>
+            <span>Toggle StudyTube</span>
+            <kbd>P</kbd>
+            <span>Toggle PDF Studio</span>
             <kbd>,</kbd>
             <span>Open Settings</span>
             <kbd>Esc</kbd>
@@ -3917,6 +4084,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           currentRoomCode={currentRoomCode}
           onJoinedRoom={onJoinedRoom || (() => {})}
           onLeftRoom={onLeftRoom || (() => {})}
+          roomChatWindowOpen={roomChatWindowOpen}
+          onPopoutChatWindow={onPopoutRoomChat}
+          userLevel={userLevel ?? computeSeasonLevel(sessions, settings.timer.streakGoal).level}
+          profileSnapshot={profileSnapshot}
+          onUpdateSettingsName={name => updateSettingField('name', name)}
         />
       </div>
     );
@@ -3924,6 +4096,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   /* ----- Cloud Sync Tab Render ----- */
   const renderCloud = () => {
+    const cloudStats = computeStats(sessions, tasks, settings.timer.streakGoal);
     return (
       <div className="content-inner">
         <h1 id="setTitle">Account</h1>
@@ -3932,6 +4105,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </p>
         <CloudAccountSection
           settings={settings}
+          sessions={sessions}
+          streakDays={cloudStats.currentStreak}
           timerState={
             timerState || {
               status: 'idle',

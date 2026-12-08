@@ -14,6 +14,12 @@ import {
 } from '../types';
 import { sanitizeTodoItems, sanitizeTodoPrefs } from './todoEngine';
 import { normalizeGuiScale } from './guiScale';
+import {
+  sanitizeDopamineStats,
+  sanitizeDopaminePrefs,
+  type DopamineProfileStats,
+  type DopaminePrefs,
+} from './dopamineEngine';
 
 export const Store = (() => {
   const K = {
@@ -25,6 +31,8 @@ export const Store = (() => {
     timer: 'foco.timer.v1',
     notes: 'foco.notes.v1',
     focusStats: 'peakus.focus_stats.v1',
+    dopamineStats: 'peakus.dopamine_stats.v1',
+    dopaminePrefs: 'peakus.dopamine_prefs.v1',
   };
 
   const mem = new Map<string, string>();
@@ -94,11 +102,14 @@ export const Store = (() => {
     for (const k of Object.keys(s.sounds.levels)) {
       s.sounds.levels[k] = U.clamp(Number(s.sounds.levels[k]) || 0, 0, 100);
     }
-    if (!['home', 'focus', 'ambient'].includes(s.mode)) s.mode = 'focus';
-    for (const m of ['home', 'focus', 'ambient'] as const) {
-      const mm = s.modes[m];
+    if (!['home', 'focus', 'ambient', 'spaces'].includes(s.mode)) s.mode = 'focus';
+    for (const m of ['home', 'focus', 'ambient', 'spaces'] as const) {
+      if (!s.modes[m]) {
+        s.modes[m] = U.clone((DEFAULTS.modes as any)[m] || DEFAULTS.modes.focus);
+      }
+      const mm = s.modes[m]!;
       const bg = raw?.modes?.[m]?.bg;
-      mm.bg = normBg(bg) || U.clone(DEFAULTS.modes[m].bg);
+      mm.bg = normBg(bg) || U.clone(((DEFAULTS.modes as any)[m] || DEFAULTS.modes.focus).bg);
       mm.dim = U.clamp(+mm.dim || 0, 0, 90);
       mm.blur = U.clamp(+mm.blur || 0, 0, 30);
       mm.posX = U.clamp(+mm.posX, 0, 100);
@@ -234,6 +245,7 @@ export const Store = (() => {
           ms,
           plannedMs: Number(s.plannedMs) || ms,
           completed: !!s.completed,
+          hardcore: !!s.hardcore,
           taskId: typeof s.taskId === 'string' ? s.taskId : null,
           title: typeof s.title === 'string' ? s.title.slice(0, 200) : '',
           phase: typeof s.phase === 'string' ? s.phase : s.kind,
@@ -310,6 +322,10 @@ export const Store = (() => {
     saveTodos: (items: TodoItem[]) => write(K.todos, sanitizeTodoItems(items)),
     loadTodoPrefs: (): TodoNotificationPrefs => sanitizeTodoPrefs(read<unknown>(K.todoPrefs, {})),
     saveTodoPrefs: (prefs: TodoNotificationPrefs) => write(K.todoPrefs, sanitizeTodoPrefs(prefs)),
+    loadDopamineStats: (): DopamineProfileStats => sanitizeDopamineStats(read<unknown>(K.dopamineStats, {})),
+    saveDopamineStats: (stats: DopamineProfileStats) => write(K.dopamineStats, sanitizeDopamineStats(stats)),
+    loadDopaminePrefs: (): DopaminePrefs => sanitizeDopaminePrefs(read<unknown>(K.dopaminePrefs, {})),
+    saveDopaminePrefs: (prefs: DopaminePrefs) => write(K.dopaminePrefs, sanitizeDopaminePrefs(prefs)),
     normSettings,
     normTasks,
     normHistory,

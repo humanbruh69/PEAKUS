@@ -10,10 +10,11 @@ import {
   normalizeNotesInput,
   sanitizeRichNotesHtml,
 } from '../lib/notesEngine';
+import { useDopamine } from './DopamineProvider';
 
 interface NotesPopoverProps {
   open: boolean;
-  onClose: () => void;
+  onClose?: () => void;
   language?: LanguageCode;
   notes?: string;
   onUpdateNotes?: (text: string) => void;
@@ -81,6 +82,7 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
   onUpdateNotes,
   onConfirm,
 }) => {
+  const { triggerKeystroke, keystrokesEnabled, soundJuiceEnabled, toggleKeystrokes } = useDopamine();
   const [html, setHtml] = useState<string>(() =>
     normalizeNotesInput(notes ?? Store.loadNotesDoc().text)
   );
@@ -223,29 +225,22 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
     return () => document.removeEventListener('selectionchange', onSelectionChange);
   }, [open, updateToolbarState]);
 
-  const handleClose = useCallback(() => {
-    flushPendingSave();
-    onClose();
-  }, [flushPendingSave, onClose]);
-
   useEffect(() => {
-    if (!open) return;
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') handleClose();
-    };
+    if (!open) {
+      flushPendingSave();
+      return;
+    }
     const handleVisibility = () => {
       if (document.hidden) flushPendingSave();
     };
-    window.addEventListener('keydown', handleKey);
     window.addEventListener('pagehide', flushPendingSave);
     document.addEventListener('visibilitychange', handleVisibility);
     return () => {
-      window.removeEventListener('keydown', handleKey);
       window.removeEventListener('pagehide', flushPendingSave);
       document.removeEventListener('visibilitychange', handleVisibility);
       flushPendingSave();
     };
-  }, [open, handleClose, flushPendingSave]);
+  }, [open, flushPendingSave]);
 
   const scheduleNotesSave = useCallback(
     (rawHtml: string) => {
@@ -453,6 +448,17 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
       }
     }
 
+    if (
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      !['Shift', 'Control', 'Alt', 'Meta', 'CapsLock', 'Escape', 'Tab', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(
+        e.key
+      )
+    ) {
+      triggerKeystroke();
+    }
+
     if (e.key === 'Enter' && !e.shiftKey) {
       const editor = editorRef.current;
       const sel = window.getSelection();
@@ -585,26 +591,9 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
 
   return (
     <div
-      className="pop notes-pop"
-      role="dialog"
+      className="pop notes-pop window-embedded"
       aria-label={t('notepadTitle', language)}
     >
-      {/* Mobile grab handle accent matching reference screenshot */}
-      <div className="notes-grab-bar" aria-hidden="true" />
-
-      {/* Clean Header */}
-      <div className="notes-head">
-        <h2>{t('notepadTitle', language)}</h2>
-        <button
-          type="button"
-          className="x-btn"
-          aria-label="Close notepad"
-          onClick={handleClose}
-        >
-          <Icon name="x" />
-        </button>
-      </div>
-
       {/* Meta Row: Word & Character Counter + Trash Button */}
       <div className="notes-meta-bar">
         <div className="notes-counts" data-testid="notesWordCount">
@@ -616,16 +605,35 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
             <span className="notes-saving-pill">{t('notesSaving', language)}</span>
           )}
         </div>
-        <button
-          type="button"
-          className="notes-trash-btn"
-          aria-label={t('clearNotes', language)}
-          title={t('clearNotes', language)}
-          disabled={empty}
-          onClick={handleClearAll}
-        >
-          <Icon name="trash" />
-        </button>
+        <div className="notes-meta-actions" style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+          <button
+            type="button"
+            className={`notes-key-sfx-btn ${soundJuiceEnabled && keystrokesEnabled ? 'on' : ''}`}
+            data-testid="notesKeystrokeToggle"
+            aria-pressed={soundJuiceEnabled && keystrokesEnabled}
+            title={
+              soundJuiceEnabled
+                ? keystrokesEnabled
+                  ? 'Mechanical keystrokes: ON'
+                  : 'Mechanical keystrokes: OFF'
+                : 'Enable Sound FX & Juice in bottom dock for keystrokes'
+            }
+            onClick={toggleKeystrokes}
+          >
+            <span aria-hidden="true">⌨</span>
+            <span>SFX</span>
+          </button>
+          <button
+            type="button"
+            className="notes-trash-btn"
+            aria-label={t('clearNotes', language)}
+            title={t('clearNotes', language)}
+            disabled={empty}
+            onClick={handleClearAll}
+          >
+            <Icon name="trash" />
+          </button>
+        </div>
       </div>
 
       {/* Formatting Toolbar */}

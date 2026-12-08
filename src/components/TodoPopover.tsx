@@ -33,10 +33,12 @@ import {
   type TodoSortBy,
 } from '../lib/todoEngine';
 import { isTodoFocusedNow, isTodoInFocusQueue } from '../lib/focusQueueSync';
+import { useDopamine } from './DopamineProvider';
 
 interface TodoPopoverProps {
   open: boolean;
-  onClose: () => void;
+  isFocused?: boolean;
+  onClose?: () => void;
   todos: TodoItem[];
   onUpdateTodos: (next: TodoItem[]) => void;
   tasks?: Task[];
@@ -79,7 +81,7 @@ const SORT_CYCLE: TodoSortBy[] = ['smart', 'due', 'priority', 'title', 'created'
 
 export const TodoPopover: React.FC<TodoPopoverProps> = ({
   open,
-  onClose,
+  isFocused = true,
   todos,
   onUpdateTodos,
   tasks = [],
@@ -94,6 +96,7 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
   onToast,
   onConfirm,
 }) => {
+  const { celebrateTaskCheckoff } = useDopamine();
   const [viewMode, setViewMode] = useState<TodoViewMode>(todoPrefs.defaultView || 'list');
   const [filter, setFilter] = useState<TodoFilter>('all');
   const [priorityFilter, setPriorityFilter] = useState<TodoPriority | 'all'>('all');
@@ -150,24 +153,27 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
     }
     const tick = setInterval(() => setNowTick(Date.now()), 30000);
     const onKeyDown = (e: KeyboardEvent) => {
+      if (!isFocused) return;
       if (e.key === 'Escape') {
         if (selectedTodoId) {
+          e.preventDefault();
+          e.stopPropagation();
           setSelectedTodoId(null);
           return;
         }
         if (scheduleEditorId) {
+          e.preventDefault();
+          e.stopPropagation();
           setScheduleEditorId(null);
-          return;
         }
-        onClose();
       }
     };
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       clearInterval(tick);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open, onClose, scheduleEditorId, selectedTodoId]);
+  }, [open, isFocused, scheduleEditorId, selectedTodoId]);
 
   useEffect(() => {
     if (searchOpen) {
@@ -284,7 +290,13 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
     onUpdateTodos(todos.map(item => (item.id === id ? updater(item) : item)));
   };
 
-  const setTodoStatus = (id: string, nextStatus: TodoStatus) => {
+  const setTodoStatus = (
+    id: string,
+    nextStatus: TodoStatus,
+    originRect?: DOMRect | null
+  ) => {
+    const existing = todos.find(t => t.id === id);
+    const wasDone = existing ? sanitizeTodoStatus(existing.status, existing.done) === 'done' : false;
     const now = Date.now();
     const nextDone = nextStatus === 'done';
     updateTodoById(id, item => ({
@@ -294,12 +306,16 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
       doneAt: nextDone ? now : null,
       updatedAt: now,
     }));
+    if (nextDone && !wasDone) {
+      celebrateTaskCheckoff(originRect, existing?.title);
+    }
   };
 
-  const handleCycleStatus = (item: TodoItem) => {
+  const handleCycleStatus = (item: TodoItem, e?: React.MouseEvent<HTMLElement>) => {
     const cur = sanitizeTodoStatus(item.status, item.done);
     const next = cycleTodoStatus(cur, item.done);
-    setTodoStatus(item.id, next);
+    const rect = e?.currentTarget ? e.currentTarget.getBoundingClientRect() : null;
+    setTodoStatus(item.id, next, rect);
   };
 
   const cycleItemPriority = (id: string) => {
@@ -478,24 +494,13 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
 
   return (
     <div
-      className="pop todo-pop notion-todo-pop"
+      className="pop todo-pop notion-todo-pop window-embedded"
       id="todoPopover"
-      role="dialog"
       aria-label="To-dos"
     >
-      {/* Notion Page Header */}
-      <div className="pop-head todo-head">
-        <span className="badge-ic" aria-hidden="true">
-          <Icon name="todoBell" />
-        </span>
-
+      {/* Compact Workspace Summary Bar */}
+      <div className="pop-head todo-head todo-subhead">
         <div className="todo-head-titlewrap">
-          <div className="todo-title-row">
-            <h2>To-dos</h2>
-            <span className="todo-beta-badge" data-testid="todoBetaBadge">
-              {translate('betaLabel', language)}
-            </span>
-          </div>
           <span className="todo-head-sub">
             {progress.total === 0
               ? 'Master Planner & Backlog · Timed do-now alerts'
@@ -507,7 +512,7 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
 
         {/* Tabular completion ring */}
         <div className="todo-ring-wrap" title={`${progress.completed}/${progress.total} completed`}>
-          <svg width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true">
             <circle
               cx="14"
               cy="14"
@@ -544,15 +549,6 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
           onClick={() => setStudioOpen(prev => !prev)}
         >
           <Icon name="bell" />
-        </button>
-
-        <button
-          type="button"
-          className="x-btn"
-          aria-label="Close Todo List"
-          onClick={onClose}
-        >
-          <Icon name="x" />
         </button>
       </div>
 
@@ -828,7 +824,7 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
                         key={st}
                         type="button"
                         className={`notion-status-btn status-${st} ${active ? 'on' : ''}`}
-                        onClick={() => setTodoStatus(selectedTodo.id, st)}
+                        onClick={e => setTodoStatus(selectedTodo.id, st, e.currentTarget.getBoundingClientRect())}
                       >
                         {STATUS_LABEL[st]}
                       </button>
@@ -1313,10 +1309,11 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
                                   {colStatus !== 'done' && (
                                     <button
                                       type="button"
-                                      onClick={() =>
+                                      onClick={e =>
                                         setTodoStatus(
                                           item.id,
-                                          colStatus === 'todo' ? 'in_progress' : 'done'
+                                          colStatus === 'todo' ? 'in_progress' : 'done',
+                                          e.currentTarget.getBoundingClientRect()
                                         )
                                       }
                                     >
@@ -1403,7 +1400,7 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
                           return (
                             <tr key={item.id} className={item.done ? 'done' : ''}>
                               <td className="col-check">
-                                {renderStatusCheck(item, () => handleCycleStatus(item))}
+                                {renderStatusCheck(item, e => handleCycleStatus(item, e as React.MouseEvent<HTMLElement>))}
                               </td>
                               <td className="col-title">
                                 <div className="notion-table-title-cell">
@@ -1443,7 +1440,11 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
                                   className={`notion-status-select status-${status}`}
                                   value={status}
                                   onChange={e =>
-                                    setTodoStatus(item.id, e.target.value as TodoStatus)
+                                    setTodoStatus(
+                                      item.id,
+                                      e.target.value as TodoStatus,
+                                      e.currentTarget.getBoundingClientRect()
+                                    )
                                   }
                                 >
                                   <option value="todo">To Do</option>
@@ -1569,7 +1570,7 @@ export const TodoPopover: React.FC<TodoPopoverProps> = ({
                         }`}
                       >
                         <div className="todo-item-row">
-                          {renderStatusCheck(item, () => handleCycleStatus(item))}
+                          {renderStatusCheck(item, e => handleCycleStatus(item, e as React.MouseEvent<HTMLElement>))}
 
                           <button
                             type="button"

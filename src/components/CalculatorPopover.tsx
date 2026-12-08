@@ -11,7 +11,8 @@ import {
 
 interface CalculatorPopoverProps {
   open: boolean;
-  onClose: () => void;
+  isFocused?: boolean;
+  onClose?: () => void;
   language?: LanguageCode;
   onAppendToNotes?: (text: string) => void;
   onToast?: (msg: string, type?: '' | 'err') => void;
@@ -21,7 +22,7 @@ const HISTORY_STORAGE_KEY = 'peakus.calc.history.v1';
 
 export const CalculatorPopover: React.FC<CalculatorPopoverProps> = ({
   open,
-  onClose,
+  isFocused = true,
   language = 'en',
   onAppendToNotes,
   onToast,
@@ -137,18 +138,21 @@ export const CalculatorPopover: React.FC<CalculatorPopoverProps> = ({
     return res.ok ? res.formatted : null;
   }, [expr, angleMode, ans, justEvaluated]);
 
-  // Keyboard support while Calculator popover is open
+  // Keyboard support while Calculator window is open & focused
   useEffect(() => {
-    if (!open) return;
+    if (!open || !isFocused) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        onClose();
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
         return;
       }
+
       if (e.key === 'Enter' || e.key === '=') {
         e.preventDefault();
         handleEvaluate();
@@ -196,7 +200,7 @@ export const CalculatorPopover: React.FC<CalculatorPopoverProps> = ({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [open, onClose, handleEvaluate, handleBackspace, handleClear, appendToken]);
+  }, [open, isFocused, handleEvaluate, handleBackspace, handleClear, appendToken]);
 
   if (!open) return null;
 
@@ -218,45 +222,29 @@ export const CalculatorPopover: React.FC<CalculatorPopoverProps> = ({
 
   return (
     <div
-      className="pop calc-pop"
+      className="pop calc-pop window-embedded"
       id="calculatorPopover"
-      role="dialog"
       aria-label={t('calculator', language)}
     >
-      <div className="pop-head">
-        <span className="badge-ic" aria-hidden="true">
-          <Icon name="calculator" />
-        </span>
-        <h2>{t('calculator', language)}</h2>
-
-        <div className="calc-mode-seg" role="group" aria-label="Calculator mode">
-          <button
-            type="button"
-            className={!scientific ? 'on' : ''}
-            onClick={() => setScientific(false)}
-          >
-            Std
-          </button>
-          <button
-            type="button"
-            className={scientific ? 'on' : ''}
-            onClick={() => setScientific(true)}
-          >
-            Sci
-          </button>
-        </div>
-
-        <button
-          type="button"
-          className="x-btn"
-          aria-label="Close calculator"
-          onClick={onClose}
-        >
-          <Icon name="x" />
-        </button>
-      </div>
-
       <div className="pop-body calc-body">
+        <div className="calc-toolbar">
+          <div className="calc-mode-seg" role="group" aria-label="Calculator mode">
+            <button
+              type="button"
+              className={!scientific ? 'on' : ''}
+              onClick={() => setScientific(false)}
+            >
+              Std
+            </button>
+            <button
+              type="button"
+              className={scientific ? 'on' : ''}
+              onClick={() => setScientific(true)}
+            >
+              Sci
+            </button>
+          </div>
+        </div>
         {/* Frosted Display Screen */}
         <div className="calc-screen">
           <div className="calc-screen-top">

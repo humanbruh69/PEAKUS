@@ -207,12 +207,16 @@ export function buildYouTubeWatchUrl(id: string): string {
 /**
  * Builds the URL for background video iframe embedding
  */
-export function buildBackgroundEmbedUrl(videoId: string): string {
+export function buildBackgroundEmbedUrl(videoId: string, startSeconds?: number): string {
   const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : 'http://localhost:3000';
-  return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${videoId}&playsinline=1&rel=0&showinfo=0&modestbranding=1&iv_load_policy=3&disablekb=1&enablejsapi=1&origin=${encodeURIComponent(origin)}`;
+  const startParam =
+    typeof startSeconds === 'number' && Number.isFinite(startSeconds) && startSeconds >= 1
+      ? `&start=${Math.floor(startSeconds)}`
+      : '';
+  return `https://www.youtube-nocookie.com/embed/${videoId}?autoplay=1&mute=1&controls=0&loop=1&playlist=${videoId}&playsinline=1&rel=0&showinfo=0&modestbranding=1&iv_load_policy=3&disablekb=1&enablejsapi=1${startParam}&origin=${encodeURIComponent(origin)}`;
 }
 
 /**

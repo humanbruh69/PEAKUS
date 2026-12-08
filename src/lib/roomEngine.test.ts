@@ -7,9 +7,11 @@ import {
   sortMembersLeaderboard,
   computeRoomTotalFocusMs,
   pickNextHostMember,
-  formatSprintCountdown,
   computeUnreadMessagesCount,
   sortRoomMessagesChronologically,
+  formatCompactTimer,
+  computeMemberLiveCountdown,
+  computeRoomAccountabilitySummary,
 } from './roomEngine';
 
 test('buildRoomInviteUrl and extractInviteRoomCode roundtrip cleanly', () => {
@@ -87,25 +89,6 @@ test('pickNextHostMember selects longest-tenured active member excluding leaving
   assert.equal(pickNextHostMember([{ userId: 'host', joinedAt: 100 }], 'host'), null);
 });
 
-test('formatSprintCountdown tracks 60s sprint start and ready grace window', () => {
-  const now = 1700000000000;
-  assert.deepEqual(formatSprintCountdown(now + 45200, now), {
-    active: true,
-    ready: false,
-    secondsLeft: 46,
-  });
-  assert.deepEqual(formatSprintCountdown(now - 2000, now), {
-    active: false,
-    ready: true,
-    secondsLeft: 0,
-  });
-  assert.deepEqual(formatSprintCountdown(now - 30000, now), {
-    active: false,
-    ready: false,
-    secondsLeft: 0,
-  });
-});
-
 test('computeUnreadMessagesCount counts only non-system messages from others after lastReadAt', () => {
   const msgs = [
     { id: '1', senderId: 'other', createdAt: 100, type: 'chat' as const },
@@ -129,6 +112,55 @@ test('sortRoomMessagesChronologically orders descending recent messages oldest-t
     sorted.map(m => m.id),
     ['msg_103', 'msg_104a', 'msg_104b', 'msg_105']
   );
-  // Does not mutate input array
   assert.equal(recentWindowDesc[0].id, 'msg_105');
 });
+
+test('computeMemberLiveCountdown and computeRoomAccountabilitySummary track focusing, break overtime, and idle ratios', () => {
+  const now = 1700000000000;
+  assert.equal(formatCompactTimer(125000), '2:05');
+  assert.equal(formatCompactTimer(3661000), '1:01:01');
+
+  const members = [
+    {
+      userId: 'u1',
+      status: 'focusing' as const,
+      timerPhase: 'focus' as const,
+      timerTargetEndAt: now + 15 * 60000,
+    },
+    {
+      userId: 'u2',
+      status: 'break' as const,
+      timerPhase: 'short' as const,
+      timerTargetEndAt: now - 8 * 60000, // 8m past break end
+    },
+    {
+      userId: 'u3',
+      status: 'idle' as const,
+      timerPhase: 'focus' as const,
+      timerRemainingMs: 20 * 60000,
+    },
+  ];
+
+  const c1 = computeMemberLiveCountdown(members[0], now);
+  assert.equal(c1?.isRunning, true);
+  assert.equal(c1?.remainingMs, 15 * 60000);
+  assert.equal(c1?.isBreakOvertime, false);
+
+  const c2 = computeMemberLiveCountdown(members[1], now);
+  assert.equal(c2?.isBreakOvertime, true);
+  assert.equal(c2?.overtimeMs, 8 * 60000);
+
+  const c3 = computeMemberLiveCountdown(members[2], now);
+  assert.equal(c3?.isRunning, false);
+  assert.equal(c3?.remainingMs, 20 * 60000);
+
+  const summary = computeRoomAccountabilitySummary(members, now);
+  assert.equal(summary.totalMembers, 3);
+  assert.equal(summary.focusingCount, 1);
+  assert.equal(summary.breakCount, 1);
+  assert.equal(summary.idleCount, 1);
+  assert.equal(summary.overtimeBreakCount, 1);
+  assert.deepEqual(summary.overtimeUserIds, ['u2']);
+  assert.equal(summary.activeFocusRatioPct, 33);
+});
+

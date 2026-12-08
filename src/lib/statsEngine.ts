@@ -271,3 +271,88 @@ export function computeStats(
     generateHeatmap,
   };
 }
+
+export interface TaskBreakdownItem {
+  taskId: string;
+  title: string;
+  ms: number;
+  completedCount: number;
+  totalCount: number;
+  sharePct: number;
+  done: boolean;
+  lastActiveAt: number;
+}
+
+export function computeTaskBreakdown(
+  sessions: Session[],
+  tasks: Task[],
+  rangeDays: 7 | 14 | 30 | 'all' = 7,
+  referenceDate: Date = new Date()
+): { items: TaskBreakdownItem[]; totalFocusMs: number } {
+  const todayMidnight = getLocalStartOfDay(referenceDate);
+  const minStartMs =
+    rangeDays === 'all' ? 0 : addLocalDays(todayMidnight, -(rangeDays - 1)).getTime();
+
+  const liveTaskMap = new Map<string, Task>();
+  for (const t of tasks) {
+    if (t && t.id) liveTaskMap.set(t.id, t);
+  }
+
+  const agg = new Map<
+    string,
+    { title: string; ms: number; completedCount: number; totalCount: number; done: boolean; lastActiveAt: number }
+  >();
+  let totalFocusMs = 0;
+
+  for (const s of sessions) {
+    if (!s || s.kind !== 'focus' || typeof s.start !== 'number' || typeof s.end !== 'number' || s.end < s.start) {
+      continue;
+    }
+    if (s.start < minStartMs) continue;
+
+    const duration = Math.max(0, s.ms || s.end - s.start);
+    if (duration <= 0) continue;
+
+    totalFocusMs += duration;
+    const key = s.taskId || `title:${(s.title || 'General Focus').trim().toLowerCase() || 'general'}`;
+    const matchedTask = s.taskId ? liveTaskMap.get(s.taskId) : undefined;
+    const resolvedTitle =
+      matchedTask?.title?.trim() || s.title?.trim() || 'General Focus';
+
+    const cur = agg.get(key) || {
+      title: resolvedTitle,
+      ms: 0,
+      completedCount: 0,
+      totalCount: 0,
+      done: Boolean(matchedTask?.done),
+      lastActiveAt: s.end,
+    };
+    cur.ms += duration;
+    cur.totalCount += 1;
+    if (s.completed) cur.completedCount += 1;
+    if (s.end > cur.lastActiveAt) cur.lastActiveAt = s.end;
+    if (matchedTask?.title?.trim()) cur.title = matchedTask.title.trim();
+    if (matchedTask) cur.done = Boolean(matchedTask.done);
+    agg.set(key, cur);
+  }
+
+  const items: TaskBreakdownItem[] = Array.from(agg.entries())
+    .map(([taskId, v]) => ({
+      taskId,
+      title: v.title,
+      ms: v.ms,
+      completedCount: v.completedCount,
+      totalCount: v.totalCount,
+      sharePct: totalFocusMs > 0 ? Math.round((v.ms / totalFocusMs) * 100) : 0,
+      done: v.done,
+      lastActiveAt: v.lastActiveAt,
+    }))
+    .sort((a, b) => {
+      if (b.ms !== a.ms) return b.ms - a.ms;
+      if (b.totalCount !== a.totalCount) return b.totalCount - a.totalCount;
+      return a.title.localeCompare(b.title);
+    });
+
+  return { items, totalFocusMs };
+}
+

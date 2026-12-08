@@ -6,6 +6,11 @@ import { PomodoroPreset, getCustomPresets, setAllCustomPresets, DEFAULT_PRESETS 
 import { DEFAULTS } from './constants';
 import { Store } from './store';
 import { DEFAULT_TODO_PREFS, sanitizeTodoItems, sanitizeTodoPrefs } from './todoEngine';
+import {
+  DEFAULT_DOPAMINE_STATS,
+  sanitizeDopamineStats,
+  type DopamineProfileStats,
+} from './dopamineEngine';
 
 export enum OperationType {
   CREATE = 'create',
@@ -79,6 +84,7 @@ export type CloudSyncDomain =
   | 'presets'
   | 'timer'
   | 'pomodoro'
+  | 'dopamine'
   | 'displayName';
 
 export interface CloudSyncStatusState {
@@ -189,6 +195,7 @@ export interface CloudUserData {
     cycleTally?: number;
     focusStats?: Record<string, any>;
   };
+  dopamine?: DopamineProfileStats;
   updatedAt: number;
 }
 
@@ -287,6 +294,7 @@ export interface CloudDomainPatch {
   presets?: PomodoroPreset[];
   timer?: TimerState | null;
   pomodoro?: CloudUserData['pomodoro'];
+  dopamine?: DopamineProfileStats;
   displayName?: string;
 }
 
@@ -359,6 +367,10 @@ export function buildCloudDomainPatch(
   if (patch.pomodoro !== undefined) {
     payload.pomodoro = patch.pomodoro;
     domains.push('pomodoro');
+  }
+  if (patch.dopamine !== undefined) {
+    payload.dopamine = sanitizeDopamineStats(patch.dopamine);
+    domains.push('dopamine');
   }
   if (patch.displayName !== undefined) {
     payload.displayName = String(patch.displayName);
@@ -434,7 +446,8 @@ export function clearLocalDeviceWorkspace(): void {
       localStorage.removeItem('peakus.focus_stats.v1');
       localStorage.removeItem('peakus.room_code');
     }
-    Store.saveFocusStats({});
+      Store.saveFocusStats({});
+      Store.saveDopamineStats(DEFAULT_DOPAMINE_STATS);
   } catch (err) {
     console.warn('Error clearing local workspace:', err);
   }
@@ -471,6 +484,7 @@ export async function initializeNewUserCloud(userId: string): Promise<boolean> {
         cycleTally: 0,
         focusStats: {},
       },
+      dopamine: { ...DEFAULT_DOPAMINE_STATS },
       updatedAt: Date.now(),
     };
     await setDoc(userRef, JSON.parse(JSON.stringify(initialData)), { merge: true });
@@ -548,6 +562,7 @@ export async function pushAllToCloud(
     customPresets?: PomodoroPreset[];
     customDisplayName?: string;
     customFocusStats?: Record<string, any>;
+    customDopamine?: DopamineProfileStats;
   }
 ): Promise<boolean> {
   if (!userId) return false;
@@ -564,6 +579,7 @@ export async function pushAllToCloud(
     currentSettings.name ??
     undefined;
   const currentFocusStats = options?.customFocusStats ?? Store.loadFocusStats();
+  const currentDopamine = options?.customDopamine ?? Store.loadDopamineStats();
 
   return pushCloudDomains(userId, {
     ...(userDisplayName ? { displayName: userDisplayName } : {}),
@@ -588,6 +604,7 @@ export async function pushAllToCloud(
       cycleTally: Number(currentTimer?.cycle) || 0,
       focusStats: currentFocusStats || {},
     },
+    dopamine: currentDopamine,
   });
 }
 
@@ -610,6 +627,7 @@ export function subscribeToCloud(
     onDisplayName?: (displayName: string) => void;
     onPausedTimer?: (timer: any) => void;
     onPomodoro?: (pomodoro: any) => void;
+    onDopamine?: (dopamine: DopamineProfileStats) => void;
   },
   isLocalTimerRunning: () => boolean
 ): Unsubscribe {
@@ -729,6 +747,14 @@ export function subscribeToCloud(
           shouldApplyRemoteDomain('pomodoro', hasPendingWrites, initial)
         ) {
           handlers.onPomodoro(data.pomodoro);
+        }
+
+        if (
+          data.dopamine &&
+          handlers.onDopamine &&
+          shouldApplyRemoteDomain('dopamine', hasPendingWrites, initial)
+        ) {
+          handlers.onDopamine(sanitizeDopamineStats(data.dopamine));
         }
 
         // Sync timer if remote timer exists AND local timer is not actively running

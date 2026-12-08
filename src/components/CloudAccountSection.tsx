@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
@@ -10,7 +10,7 @@ import {
   User,
 } from 'firebase/auth';
 import { auth } from '../lib/firebase';
-import { Settings, TimerState } from '../types';
+import { Session, Settings, TimerState } from '../types';
 import {
   pushCloudDomains,
   clearLocalDeviceWorkspace,
@@ -18,11 +18,21 @@ import {
   subscribeCloudSyncStatus,
   type CloudSyncStatusState,
 } from '../lib/cloudSync';
+import {
+  computeProfileStats,
+  loadLocalProfileMeta,
+  saveLocalProfileMeta,
+  type PublicProfile,
+} from '../lib/profileEngine';
+import { fetchPublicProfile, syncMyPublicProfile } from '../lib/userProfileSync';
+import { FlexCard } from './UserProfileModal';
 import { Icon } from './Icons';
 
 interface CloudAccountSectionProps {
   settings: Settings;
   timerState: TimerState;
+  sessions?: Session[];
+  streakDays?: number;
   onToast: (msg: string, type?: '' | 'err') => void;
   lang?: string;
   onUpdateSettingsName?: (name: string) => void;
@@ -31,6 +41,8 @@ interface CloudAccountSectionProps {
 
 export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
   settings,
+  sessions = [],
+  streakDays = 0,
   onToast,
   onUpdateSettingsName,
   onForceSync,
@@ -42,25 +54,140 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
   const [displayNameInput, setDisplayNameInput] = useState('');
   const [editingName, setEditingName] = useState(false);
   const [savingName, setSavingName] = useState(false);
+  const [savingFlex, setSavingFlex] = useState(false);
+  const [profileMeta, setProfileMeta] = useState(() => loadLocalProfileMeta());
   const [loading, setLoading] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncState, setSyncState] = useState<CloudSyncStatusState>(() => getCloudSyncStatus());
 
   useEffect(() => {
+    let active = true;
     const unsubSync = subscribeCloudSyncStatus(setSyncState);
-    const unsub = onAuthStateChanged(auth, user => {
+    const unsub = onAuthStateChanged(auth, async user => {
+      if (!active) return;
       setCurrentUser(user);
-      if (user?.displayName) {
-        setDisplayNameInput(user.displayName);
-      } else if (settings.name) {
-        setDisplayNameInput(settings.name);
+      if (user) {
+        const remote = await fetchPublicProfile(user.uid);
+        if (!active || !remote) return;
+        const prev = loadLocalProfileMeta();
+        const merged = {
+          bio: remote.bio || prev.bio,
+          avatarEmoji: remote.avatarEmoji || prev.avatarEmoji,
+          avatarPhotoUrl: remote.avatarPhotoUrl || prev.avatarPhotoUrl,
+          highestLevel: Math.max(prev.highestLevel, remote.highestLevel),
+        };
+        setProfileMeta(merged);
+        saveLocalProfileMeta(merged);
       }
     });
     return () => {
+      active = false;
       unsubSync();
       unsub();
     };
-  }, [settings.name]);
+  }, []);
+
+  useEffect(() => {
+    if (editingName) return;
+    const preferred = currentUser?.displayName || settings.name || '';
+    if (preferred) {
+      setDisplayNameInput(preferred);
+    }
+  }, [currentUser?.displayName, settings.name, editingName]);
+
+  const computedMetrics = useMemo(
+    () =>
+      computeProfileStats(
+        sessions,
+        streakDays,
+        settings.timer?.streakGoal || 25,
+        profileMeta.highestLevel
+      ),
+    [sessions, streakDays, settings.timer?.streakGoal, profileMeta.highestLevel]
+  );
+
+  // Keep highest season rank monotonically updated locally
+  useEffect(() => {
+    if (computedMetrics.highestLevel > profileMeta.highestLevel) {
+      const nextMeta = { ...profileMeta, highestLevel: computedMetrics.highestLevel };
+      setProfileMeta(nextMeta);
+      saveLocalProfileMeta(nextMeta);
+    }
+  }, [computedMetrics.highestLevel, profileMeta]);
+
+  const flexProfile: PublicProfile = useMemo(() => {
+    const fallbackName =
+      currentUser?.displayName ||
+      settings.name?.trim() ||
+      currentUser?.email?.split('@')[0] ||
+      'Peakus Scholar';
+    return {
+      userId: currentUser?.uid || 'local-preview-you',
+      displayName: fallbackName,
+      bio: profileMeta.bio,
+      avatarEmoji: profileMeta.avatarEmoji,
+      avatarPhotoUrl: profileMeta.avatarPhotoUrl,
+      level: computedMetrics.level,
+      highestLevel: computedMetrics.highestLevel,
+      rawFocusHours: computedMetrics.rawFocusHours,
+      hardcorePercent: computedMetrics.hardcorePercent,
+      streakDays: computedMetrics.streakDays,
+      sessionsCount: computedMetrics.sessionsCount,
+      updatedAt: Date.now(),
+    };
+  }, [currentUser, settings.name, profileMeta, computedMetrics]);
+
+  const handleSaveFlexProfile = async (patch: {
+    displayName: string;
+    bio: string;
+    avatarEmoji: string;
+    avatarPhotoUrl: string;
+  }) => {
+    setSavingFlex(true);
+    try {
+      const nextMeta = {
+        bio: patch.bio,
+        avatarEmoji: patch.avatarEmoji,
+        avatarPhotoUrl: patch.avatarPhotoUrl,
+        highestLevel: computedMetrics.highestLevel,
+      };
+      setProfileMeta(nextMeta);
+      saveLocalProfileMeta(nextMeta);
+
+      if (onUpdateSettingsName && patch.displayName) {
+        onUpdateSettingsName(patch.displayName);
+      }
+
+      if (currentUser) {
+        if (patch.displayName && patch.displayName !== currentUser.displayName) {
+          await updateProfile(currentUser, { displayName: patch.displayName });
+          setCurrentUser({ ...currentUser, displayName: patch.displayName } as User);
+          setDisplayNameInput(patch.displayName);
+          await pushCloudDomains(currentUser.uid, {
+            displayName: patch.displayName,
+            settings: { ...settings, name: patch.displayName },
+          });
+        }
+        await syncMyPublicProfile({
+          displayName: patch.displayName,
+          bio: patch.bio,
+          avatarEmoji: patch.avatarEmoji,
+          avatarPhotoUrl: patch.avatarPhotoUrl,
+          level: computedMetrics.level,
+          highestLevel: computedMetrics.highestLevel,
+          rawFocusHours: computedMetrics.rawFocusHours,
+          hardcorePercent: computedMetrics.hardcorePercent,
+          streakDays: computedMetrics.streakDays,
+          sessionsCount: computedMetrics.sessionsCount,
+        });
+      }
+      onToast('Flex Card profile updated.');
+    } catch {
+      onToast('Saved locally; cloud profile sync will retry when online.', 'err');
+    } finally {
+      setSavingFlex(false);
+    }
+  };
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -148,6 +275,18 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
         displayName: trimmed,
         settings: { ...settings, name: trimmed },
       });
+      await syncMyPublicProfile({
+        displayName: trimmed,
+        bio: profileMeta.bio,
+        avatarEmoji: profileMeta.avatarEmoji,
+        avatarPhotoUrl: profileMeta.avatarPhotoUrl,
+        level: computedMetrics.level,
+        highestLevel: computedMetrics.highestLevel,
+        rawFocusHours: computedMetrics.rawFocusHours,
+        hardcorePercent: computedMetrics.hardcorePercent,
+        streakDays: computedMetrics.streakDays,
+        sessionsCount: computedMetrics.sessionsCount,
+      }).catch(() => {});
       setEditingName(false);
       onToast('Display name updated and synced to Cloud.');
     } catch {
@@ -171,6 +310,20 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
       setSyncingNow(false);
     }
   };
+
+  const flexCardBlock = (
+    <div style={{ marginBottom: '16px' }}>
+      <FlexCard
+        profile={flexProfile}
+        isSelf
+        editable
+        googlePhotoUrl={currentUser?.photoURL || undefined}
+        saving={savingFlex}
+        onSaveProfile={handleSaveFlexProfile}
+        onToast={onToast}
+      />
+    </div>
+  );
 
   if (currentUser) {
     const badgeColor =
@@ -199,7 +352,9 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
         : 'Auto-sync active';
 
     return (
-      <div className="card" style={{ borderColor: 'var(--accent-border)' }}>
+      <>
+        {flexCardBlock}
+        <div className="card" style={{ borderColor: 'var(--accent-border)' }}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '14px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
             <div
@@ -351,11 +506,14 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
           All your settings, stats, YouTube links, notes, and tasks sync automatically in the background across devices. Active timers run independently on each device.
         </div>
       </div>
+      </>
     );
   }
 
   return (
-    <div className="card" style={{ border: '1px solid var(--line)' }}>
+    <>
+      {flexCardBlock}
+      <div className="card" style={{ border: '1px solid var(--line)' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', marginBottom: '16px' }}>
         <div
           style={{
@@ -483,5 +641,6 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
         Sign in with Google
       </button>
     </div>
+    </>
   );
 };

@@ -1,29 +1,54 @@
 import React, { useState, useMemo } from 'react';
-import type { Session, Settings } from '../types';
+import type { Session, Settings, Task } from '../types';
 import { dayKey, startOfDay, addDays, fmtDur } from '../lib/utils';
+import { computeTaskBreakdown } from '../lib/statsEngine';
 import { t } from '../lib/i18n';
 import { Icon } from './Icons';
 
 interface FocusAnalyticsGraphProps {
   sessions: Session[];
+  tasks?: Task[];
   settings: Settings;
   lang: string;
 }
 
+function resolveSessionTaskKey(s: Session): string {
+  return s.taskId || `title:${(s.title || 'General Focus').trim().toLowerCase() || 'general'}`;
+}
+
 export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
   sessions,
+  tasks = [],
   settings,
   lang,
 }) => {
-  const [rangeDays, setRangeDays] = useState<7 | 14>(7);
+  const [rangeDays, setRangeDays] = useState<7 | 14 | 30>(7);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
 
   const goalMinutes = settings.timer.streakGoal || 25;
   const goalMs = goalMinutes * 60000;
 
-  // Compute daily data for the past N days
+  const taskBreakdown = useMemo(
+    () => computeTaskBreakdown(sessions, tasks, rangeDays),
+    [sessions, tasks, rangeDays]
+  );
+
+  const selectedTaskItem = useMemo(
+    () => taskBreakdown.items.find(item => item.taskId === selectedTaskId) || null,
+    [taskBreakdown.items, selectedTaskId]
+  );
+
+  // If the selected task has zero sessions in the newly picked range, clear stale filter automatically
+  const activeTaskFilterId = selectedTaskItem ? selectedTaskItem.taskId : null;
+
+  // Compute daily data for the past N days (filtered by task when selected)
   const chartData = useMemo(() => {
-    const focusSessions = sessions.filter(s => s.kind === 'focus');
+    const focusSessions = sessions.filter(s => {
+      if (s.kind !== 'focus') return false;
+      if (activeTaskFilterId && resolveSessionTaskKey(s) !== activeTaskFilterId) return false;
+      return true;
+    });
     const today = startOfDay(Date.now());
     const days: {
       date: Date;
@@ -34,7 +59,6 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
       metGoal: boolean;
     }[] = [];
 
-    // Map sessions to dayKey
     const dayMap = new Map<string, { ms: number; count: number }>();
     focusSessions.forEach(s => {
       const k = dayKey(s.start);
@@ -50,9 +74,14 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
       const k = dayKey(dTime);
       const record = dayMap.get(k) || { ms: 0, count: 0 };
       const minutes = Math.round(record.ms / 60000);
-      const dayName = d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', {
-        weekday: rangeDays === 7 ? 'short' : 'narrow',
-      });
+      const dayName =
+        rangeDays === 30
+          ? i % 5 === 0 || i === 0
+            ? d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', { day: 'numeric' })
+            : ''
+          : d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', {
+              weekday: rangeDays === 7 ? 'short' : 'narrow',
+            });
       const dateLabel = d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', {
         month: 'short',
         day: 'numeric',
@@ -69,7 +98,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
     }
 
     return days;
-  }, [sessions, rangeDays, goalMs, lang]);
+  }, [sessions, rangeDays, goalMs, lang, activeTaskFilterId]);
 
   const maxMinutes = useMemo(() => {
     const highest = Math.max(...chartData.map(d => d.minutes), goalMinutes);
@@ -107,7 +136,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
   const paddingBottom = 34;
   const paddingTop = 20;
   const chartHeight = svgHeight - paddingBottom - paddingTop;
-  const barWidth = rangeDays === 7 ? 40 : 22;
+  const barWidth = rangeDays === 7 ? 40 : rangeDays === 14 ? 22 : 11;
   const gap = (svgWidth - 60 - barWidth * rangeDays) / (rangeDays - 1 || 1);
 
   const goalY =
@@ -141,25 +170,46 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
             {t('analyticsTitle', lang as any)}
           </h3>
           <p style={{ margin: '3px 0 0', fontSize: '12.5px', color: 'var(--muted)' }}>
-            Daily study & deep work breakdown
+            {selectedTaskItem
+              ? `Filtered by task: ${selectedTaskItem.title}`
+              : 'Daily study & deep work breakdown'}
           </p>
         </div>
 
-        <div className="seg" role="group" aria-label="Range">
-          <button
-            aria-pressed={rangeDays === 7}
-            onClick={() => setRangeDays(7)}
-            style={{ padding: '4px 12px', fontSize: '12px' }}
-          >
-            {t('analytics7d', lang as any)}
-          </button>
-          <button
-            aria-pressed={rangeDays === 14}
-            onClick={() => setRangeDays(14)}
-            style={{ padding: '4px 12px', fontSize: '12px' }}
-          >
-            {t('analytics14d', lang as any)}
-          </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+          {activeTaskFilterId && (
+            <button
+              type="button"
+              data-testid="analyticsClearTaskFilter"
+              onClick={() => setSelectedTaskId(null)}
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold border border-white/15 bg-white/[0.06] hover:bg-white/[0.12] text-white/85 transition-colors"
+            >
+              All tasks ×
+            </button>
+          )}
+          <div className="seg" role="group" aria-label="Range">
+            <button
+              aria-pressed={rangeDays === 7}
+              onClick={() => setRangeDays(7)}
+              style={{ padding: '4px 12px', fontSize: '12px' }}
+            >
+              {t('analytics7d', lang as any)}
+            </button>
+            <button
+              aria-pressed={rangeDays === 14}
+              onClick={() => setRangeDays(14)}
+              style={{ padding: '4px 12px', fontSize: '12px' }}
+            >
+              {t('analytics14d', lang as any)}
+            </button>
+            <button
+              aria-pressed={rangeDays === 30}
+              onClick={() => setRangeDays(30)}
+              style={{ padding: '4px 12px', fontSize: '12px' }}
+            >
+              30d
+            </button>
+          </div>
         </div>
       </div>
 
@@ -183,7 +233,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
           <div style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 600 }}>
             {t('totalMinutes', lang as any)}
           </div>
-          <div style={{ fontSize: '17px', fontWeight: 750, color: '#fff', marginTop: '3px' }}>
+          <div className="tabular-nums" style={{ fontSize: '17px', fontWeight: 750, color: '#fff', marginTop: '3px' }}>
             {totalMinutes} <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--muted)' }}>min</span>
           </div>
         </div>
@@ -199,7 +249,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
           <div style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 600 }}>
             {t('dailyAverage', lang as any)}
           </div>
-          <div style={{ fontSize: '17px', fontWeight: 750, color: '#fff', marginTop: '3px' }}>
+          <div className="tabular-nums" style={{ fontSize: '17px', fontWeight: 750, color: '#fff', marginTop: '3px' }}>
             {avgMinutes} <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--muted)' }}>min/d</span>
           </div>
         </div>
@@ -215,7 +265,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
           <div style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 600 }}>
             {t('peakFocusDay', lang as any)}
           </div>
-          <div style={{ fontSize: '17px', fontWeight: 750, color: '#34d399', marginTop: '3px' }}>
+          <div className="tabular-nums" style={{ fontSize: '17px', fontWeight: 750, color: '#34d399', marginTop: '3px' }}>
             {peakDay && peakDay.minutes > 0 ? `${peakDay.minutes}m` : '0m'}
           </div>
         </div>
@@ -231,7 +281,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
           <div style={{ fontSize: '11px', color: 'var(--muted)', fontWeight: 600 }}>
             {t('goalAchieved', lang as any)}
           </div>
-          <div style={{ fontSize: '17px', fontWeight: 750, color: 'var(--accent-text)', marginTop: '3px' }}>
+          <div className="tabular-nums" style={{ fontSize: '17px', fontWeight: 750, color: 'var(--accent-text)', marginTop: '3px' }}>
             {metGoalCount} / {rangeDays}{' '}
             <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--muted)' }}>days</span>
           </div>
@@ -357,7 +407,7 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
                 )}
 
                 {/* Minute number on top of bar if space */}
-                {d.minutes > 0 && (
+                {d.minutes > 0 && (rangeDays !== 30 || isPeak || isHovered) && (
                   <text
                     x={x + barWidth / 2}
                     y={Math.max(paddingTop + 14, y - 5)}
@@ -371,16 +421,18 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
                 )}
 
                 {/* Day label below */}
-                <text
-                  x={x + barWidth / 2}
-                  y={svgHeight - 12}
-                  textAnchor="middle"
-                  fill={isHovered ? '#fff' : 'rgba(255, 255, 255, 0.6)'}
-                  fontSize={rangeDays === 7 ? '11' : '9.5'}
-                  fontWeight={isHovered ? '700' : '500'}
-                >
-                  {d.dayStr}
-                </text>
+                {d.dayStr && (
+                  <text
+                    x={x + barWidth / 2}
+                    y={svgHeight - 12}
+                    textAnchor="middle"
+                    fill={isHovered ? '#fff' : 'rgba(255, 255, 255, 0.6)'}
+                    fontSize={rangeDays === 7 ? '11' : '9.5'}
+                    fontWeight={isHovered ? '700' : '500'}
+                  >
+                    {d.dayStr}
+                  </text>
+                )}
               </g>
             );
           })}
@@ -408,17 +460,91 @@ export const FocusAnalyticsGraph: React.FC<FocusAnalyticsGraphProps> = ({
           >
             <span style={{ fontWeight: 650 }}>{chartData[hoveredIdx].label}</span>
             <span style={{ color: 'var(--muted)' }}>•</span>
-            <span style={{ color: 'var(--accent-text)', fontWeight: 700 }}>
+            <span className="tabular-nums" style={{ color: 'var(--accent-text)', fontWeight: 700 }}>
               {chartData[hoveredIdx].minutes} min
             </span>
             {chartData[hoveredIdx].sessionsCount > 0 && (
-              <span style={{ color: 'var(--muted)' }}>
+              <span className="tabular-nums" style={{ color: 'var(--muted)' }}>
                 ({chartData[hoveredIdx].sessionsCount} completed)
               </span>
             )}
             {chartData[hoveredIdx].metGoal && (
               <span style={{ color: '#34d399', fontWeight: 700 }}>✓ Goal</span>
             )}
+          </div>
+        )}
+      </div>
+
+      {/* Task-Tagged Breakdown (Click any task row to filter daily bar chart) */}
+      <div
+        data-testid="analyticsTaskBreakdown"
+        className="mt-4 pt-4 border-t border-white/10"
+      >
+        <div className="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
+          <div className="text-xs font-semibold text-white/85">
+            Time by Task &amp; Subject ({rangeDays}d)
+          </div>
+          <div className="text-[11px] text-white/50">
+            {taskBreakdown.items.length > 0
+              ? 'Click a task to filter chart above'
+              : 'Select an active task when starting focus to track subject hours'}
+          </div>
+        </div>
+
+        {taskBreakdown.items.length === 0 ? (
+          <div className="px-3 py-2.5 rounded-lg bg-white/[0.02] border border-white/[0.06] text-xs text-white/50">
+            No focus sessions logged in the last {rangeDays} days.
+          </div>
+        ) : (
+          <div className="flex flex-col gap-1.5">
+            {taskBreakdown.items.slice(0, 8).map(item => {
+              const isSelected = activeTaskFilterId === item.taskId;
+              return (
+                <button
+                  key={item.taskId}
+                  type="button"
+                  data-testid={`analyticsTaskRow-${item.taskId}`}
+                  aria-pressed={isSelected}
+                  onClick={() =>
+                    setSelectedTaskId(prev => (prev === item.taskId ? null : item.taskId))
+                  }
+                  className={`w-full text-left px-3 py-2 rounded-lg border transition-colors flex flex-col gap-1.5 ${
+                    isSelected
+                      ? 'bg-[var(--accent-soft)] border-[var(--accent-border)]'
+                      : 'bg-white/[0.02] border-white/[0.06] hover:bg-white/[0.05] hover:border-white/15'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-xs font-semibold text-white truncate">
+                        {item.done ? '✓ ' : ''}
+                        {item.title}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 text-[11px] text-white/65 shrink-0 tabular-nums">
+                      <span>{fmtDur(item.ms)}</span>
+                      <span className="text-white/25" aria-hidden="true">·</span>
+                      <span>
+                        {item.totalCount} {item.totalCount === 1 ? 'session' : 'sessions'}
+                      </span>
+                      <span className="text-white/25" aria-hidden="true">·</span>
+                      <span className="font-semibold text-[var(--accent-text)]">
+                        {item.sharePct}%
+                      </span>
+                    </div>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full transition-all duration-300"
+                      style={{
+                        width: `${Math.max(2, Math.min(100, item.sharePct))}%`,
+                        background: isSelected ? '#34d399' : 'var(--accent)',
+                      }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
           </div>
         )}
       </div>

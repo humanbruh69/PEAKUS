@@ -15,6 +15,11 @@ import {
 import { db, auth } from './firebase';
 import { TimerState } from '../types';
 import { pickNextHostMember, sortRoomMessagesChronologically } from './roomEngine';
+import { clampSeasonLevel } from './levelEngine';
+import { sanitizeAvatarEmoji, sanitizeAvatarPhotoUrl, sanitizeBio } from './profileEngine';
+import type { RoomSpace } from './spacesCatalog';
+
+export type { RoomSpace };
 
 export interface StudyRoomTimer {
   status: string;
@@ -38,8 +43,7 @@ export interface StudyRoom {
   maxMembers?: number;
   sharedGoalTitle?: string;
   sharedGoalTargetMs?: number;
-  groupHardcore?: boolean;
-  sprintStartAt?: number | null;
+  sharedSpace?: RoomSpace | null;
   mutedUserIds?: string[];
   kickedUserIds?: string[];
   createdAt: number;
@@ -47,13 +51,40 @@ export interface StudyRoom {
   memberCount?: number;
 }
 
+export interface RoomMemberProfileSnapshot {
+  highestLevel?: number;
+  bio?: string;
+  avatarEmoji?: string;
+  avatarPhotoUrl?: string;
+  totalFocusHours?: number;
+  hardcorePercent?: number;
+  streakDays?: number;
+}
+
+export interface RoomMemberTimerSnapshot {
+  phase: 'focus' | 'short' | 'long';
+  remainingMs: number;
+  targetEndAt?: number | null;
+}
+
 export interface RoomMember {
   userId: string;
   displayName: string;
   status: 'focusing' | 'break' | 'idle';
+  timerPhase?: 'focus' | 'short' | 'long';
+  timerRemainingMs?: number;
+  timerTargetEndAt?: number | null;
   currentTask?: string;
   activeTaskDone?: boolean;
   hardcoreMode?: boolean;
+  level?: number;
+  highestLevel?: number;
+  bio?: string;
+  avatarEmoji?: string;
+  avatarPhotoUrl?: string;
+  totalFocusHours?: number;
+  hardcorePercent?: number;
+  streakDays?: number;
   todayFocusMs: number;
   isHost: boolean;
   joinedAt: number;
@@ -146,9 +177,10 @@ export async function createStudyRoom(
   options?: {
     sharedGoalTitle?: string;
     sharedGoalTargetMs?: number;
-    groupHardcore?: boolean;
     maxMembers?: number;
     hardcoreMode?: boolean;
+    level?: number;
+    profile?: RoomMemberProfileSnapshot;
   }
 ): Promise<{ room: StudyRoom; member: RoomMember }> {
   const user = auth.currentUser;
@@ -160,6 +192,7 @@ export async function createStudyRoom(
 
   const displayName = getCurrentUserName();
   const now = Date.now();
+  const clampedLevel = clampSeasonLevel(options?.level ?? 1);
 
   const newRoom: StudyRoom = {
     code,
@@ -184,14 +217,18 @@ export async function createStudyRoom(
     maxMembers: Math.min(50, Math.max(2, options?.maxMembers || 12)),
     sharedGoalTitle: (options?.sharedGoalTitle || '').trim().slice(0, 100),
     sharedGoalTargetMs: Math.max(0, Number(options?.sharedGoalTargetMs) || 0),
-    groupHardcore: !!options?.groupHardcore,
-    sprintStartAt: null,
+    sharedSpace: null,
     mutedUserIds: [],
     kickedUserIds: [],
     createdAt: now,
     updatedAt: now,
     memberCount: 1,
   };
+
+  const initialPhase: 'focus' | 'short' | 'long' =
+    currentTimer?.phase === 'short' || currentTimer?.phase === 'long'
+      ? currentTimer.phase
+      : 'focus';
 
   const initialMember: RoomMember = {
     userId: user.uid,
@@ -202,9 +239,23 @@ export async function createStudyRoom(
           ? 'focusing'
           : 'break'
         : 'idle',
+    timerPhase: initialPhase,
+    timerRemainingMs: Math.max(0, Number(currentTimer?.remainingMs) || 0),
+    timerTargetEndAt:
+      currentTimer?.status === 'running' && typeof currentTimer.targetEndTime === 'number'
+        ? currentTimer.targetEndTime
+        : null,
     currentTask: (activeTask || '').slice(0, 120),
     activeTaskDone: false,
     hardcoreMode: !!options?.hardcoreMode,
+    level: clampedLevel,
+    highestLevel: Math.max(clampedLevel, clampSeasonLevel(options?.profile?.highestLevel ?? clampedLevel)),
+    bio: sanitizeBio(options?.profile?.bio),
+    avatarEmoji: sanitizeAvatarEmoji(options?.profile?.avatarEmoji),
+    avatarPhotoUrl: sanitizeAvatarPhotoUrl(options?.profile?.avatarPhotoUrl),
+    totalFocusHours: Math.max(0, Number(options?.profile?.totalFocusHours) || 0),
+    hardcorePercent: Math.min(100, Math.max(0, Math.round(Number(options?.profile?.hardcorePercent) || 0))),
+    streakDays: Math.max(0, Math.floor(Number(options?.profile?.streakDays) || 0)),
     todayFocusMs,
     isHost: true,
     joinedAt: now,
@@ -240,7 +291,10 @@ export async function joinStudyRoom(
   currentTimerStatus: 'focusing' | 'break' | 'idle' = 'idle',
   activeTask?: string,
   todayFocusMs: number = 0,
-  hardcoreMode: boolean = false
+  hardcoreMode: boolean = false,
+  level: number = 1,
+  profile?: RoomMemberProfileSnapshot,
+  timerSnapshot?: RoomMemberTimerSnapshot
 ): Promise<{ room: StudyRoom; member: RoomMember }> {
   const user = auth.currentUser;
   if (!user) throw new Error('Must be signed in to join a room');
@@ -279,14 +333,30 @@ export async function joinStudyRoom(
 
     const displayName = getCurrentUserName();
     const now = Date.now();
+    const clampedLevel = clampSeasonLevel(level);
 
     const member: RoomMember = {
       userId: user.uid,
       displayName,
       status: currentTimerStatus,
+      ...(timerSnapshot
+        ? {
+            timerPhase: timerSnapshot.phase,
+            timerRemainingMs: Math.max(0, Number(timerSnapshot.remainingMs) || 0),
+            timerTargetEndAt: timerSnapshot.targetEndAt ?? null,
+          }
+        : {}),
       currentTask: (activeTask || '').slice(0, 120),
       activeTaskDone: false,
       hardcoreMode,
+      level: clampedLevel,
+      highestLevel: Math.max(clampedLevel, clampSeasonLevel(profile?.highestLevel ?? clampedLevel)),
+      bio: sanitizeBio(profile?.bio),
+      avatarEmoji: sanitizeAvatarEmoji(profile?.avatarEmoji),
+      avatarPhotoUrl: sanitizeAvatarPhotoUrl(profile?.avatarPhotoUrl),
+      totalFocusHours: Math.max(0, Number(profile?.totalFocusHours) || 0),
+      hardcorePercent: Math.min(100, Math.max(0, Math.round(Number(profile?.hardcorePercent) || 0))),
+      streakDays: Math.max(0, Math.floor(Number(profile?.streakDays) || 0)),
       todayFocusMs,
       isHost,
       joinedAt: now,
@@ -517,7 +587,7 @@ export async function toggleMuteRoomMember(
 }
 
 /**
- * Host updates room lock, capacity, shared goal, group hardcore, or sprint schedule
+ * Host updates room lock, capacity, or shared goal
  */
 export async function updateRoomSettings(
   code: string,
@@ -528,8 +598,6 @@ export async function updateRoomSettings(
       | 'maxMembers'
       | 'sharedGoalTitle'
       | 'sharedGoalTargetMs'
-      | 'groupHardcore'
-      | 'sprintStartAt'
     >
   >
 ): Promise<void> {
@@ -547,36 +615,102 @@ export async function updateRoomSettings(
 }
 
 /**
- * Host starts a 60-second synchronized sprint countdown
+ * Host updates or clears the shared Room Space (synced YouTube video background for all members)
  */
-export async function scheduleRoomSprint(code: string, durationSec = 60): Promise<number> {
+export async function updateRoomSpace(
+  code: string,
+  space: RoomSpace | null
+): Promise<void> {
   const user = auth.currentUser;
-  if (!user || !code) return 0;
+  if (!user || !code) return;
   const normalized = normalizeRoomCode(code);
   const now = Date.now();
-  const sprintStartAt = now + durationSec * 1000;
+  const sanitizedSpace: RoomSpace | null = space
+    ? {
+        youtubeId: space.youtubeId.trim().slice(0, 20),
+        title: (space.title || 'Room Space').trim().slice(0, 80),
+        author: (space.author || 'YouTube').trim().slice(0, 50),
+        category: (space.category || 'lofi').trim().slice(0, 24),
+        setByUid: user.uid,
+        setByName: getCurrentUserName().slice(0, 60),
+        updatedAt: now,
+        startedAt: Number.isFinite(space.startedAt) ? Number(space.startedAt) : now,
+        anchorSeconds: Number.isFinite(space.anchorSeconds)
+          ? Math.max(0, Math.round(Number(space.anchorSeconds) * 10) / 10)
+          : 0,
+        ...(Number.isFinite(space.durationSeconds) && Number(space.durationSeconds) > 0
+          ? { durationSeconds: Math.round(Number(space.durationSeconds) * 10) / 10 }
+          : {}),
+      }
+    : null;
+
   try {
     await updateDoc(doc(db, 'rooms', normalized), {
-      sprintStartAt,
+      sharedSpace: sanitizedSpace,
       updatedAt: now,
     });
-    await setDoc(doc(db, 'rooms', normalized, 'messages', `sys_sprint_${now}`), {
-      id: `sys_sprint_${now}`,
+    const sysText = sanitizedSpace
+      ? `🌄 ${getCurrentUserName()} set the room space to "${sanitizedSpace.title}"`
+      : `🎨 ${getCurrentUserName()} cleared the shared room space.`;
+    await setDoc(doc(db, 'rooms', normalized, 'messages', `sys_space_${now}`), {
+      id: `sys_space_${now}`,
       senderId: user.uid,
       senderName: getCurrentUserName(),
-      text: `🚀 Sprint starting in ${durationSec} seconds — lock in!`,
+      text: sysText.slice(0, 360),
       type: 'system',
       createdAt: now,
     } satisfies RoomMessage).catch(() => {});
-    return sprintStartAt;
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `rooms/${normalized}`);
-    return 0;
   }
 }
 
 /**
- * Update member live presence (heartbeat, status, active task, hardcore flag)
+ * Host anchors the shared room Space playback timestamp so everyone stays at the same position simultaneously
+ */
+export async function syncRoomSpacePosition(
+  code: string,
+  space: RoomSpace,
+  anchorSeconds: number,
+  durationSeconds?: number
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !code || !space?.youtubeId) return;
+  const normalized = normalizeRoomCode(code);
+  const now = Date.now();
+  const safeAnchor = Number.isFinite(anchorSeconds)
+    ? Math.max(0, Math.round(anchorSeconds * 10) / 10)
+    : 0;
+  const safeDur =
+    typeof durationSeconds === 'number' && Number.isFinite(durationSeconds) && durationSeconds > 0
+      ? Math.round(durationSeconds * 10) / 10
+      : space.durationSeconds;
+
+  const syncedSpace: RoomSpace = {
+    youtubeId: space.youtubeId.trim().slice(0, 20),
+    title: (space.title || 'Room Space').trim().slice(0, 80),
+    author: (space.author || 'YouTube').trim().slice(0, 50),
+    category: (space.category || 'lofi').trim().slice(0, 24),
+    setByUid: space.setByUid || user.uid,
+    setByName: (space.setByName || getCurrentUserName()).slice(0, 60),
+    updatedAt: now,
+    startedAt: now,
+    anchorSeconds: safeAnchor,
+    ...(safeDur && safeDur > 0 ? { durationSeconds: safeDur } : {}),
+  };
+
+  try {
+    await updateDoc(doc(db, 'rooms', normalized), {
+      sharedSpace: syncedSpace,
+      updatedAt: now,
+    });
+  } catch (err) {
+    console.warn('Sync space position error:', err);
+  }
+}
+
+/**
+ * Update member live presence (heartbeat, status, active task, hardcore flag, profile flex stats)
  */
 export async function updateMemberPresence(
   code: string,
@@ -584,7 +718,10 @@ export async function updateMemberPresence(
   currentTask?: string,
   todayFocusMs?: number,
   hardcoreMode?: boolean,
-  activeTaskDone?: boolean
+  activeTaskDone?: boolean,
+  level?: number,
+  profile?: RoomMemberProfileSnapshot,
+  timerSnapshot?: RoomMemberTimerSnapshot
 ): Promise<void> {
   const user = auth.currentUser;
   if (!user || !code) return;
@@ -602,6 +739,21 @@ export async function updateMemberPresence(
   if (todayFocusMs !== undefined) updates.todayFocusMs = todayFocusMs;
   if (hardcoreMode !== undefined) updates.hardcoreMode = hardcoreMode;
   if (activeTaskDone !== undefined) updates.activeTaskDone = activeTaskDone;
+  if (level !== undefined) updates.level = clampSeasonLevel(level);
+  if (timerSnapshot) {
+    updates.timerPhase = timerSnapshot.phase;
+    updates.timerRemainingMs = Math.max(0, Number(timerSnapshot.remainingMs) || 0);
+    updates.timerTargetEndAt = timerSnapshot.targetEndAt ?? null;
+  }
+  if (profile) {
+    if (profile.highestLevel !== undefined) updates.highestLevel = clampSeasonLevel(profile.highestLevel);
+    if (profile.bio !== undefined) updates.bio = sanitizeBio(profile.bio);
+    if (profile.avatarEmoji !== undefined) updates.avatarEmoji = sanitizeAvatarEmoji(profile.avatarEmoji);
+    if (profile.avatarPhotoUrl !== undefined) updates.avatarPhotoUrl = sanitizeAvatarPhotoUrl(profile.avatarPhotoUrl);
+    if (profile.totalFocusHours !== undefined) updates.totalFocusHours = Math.max(0, Number(profile.totalFocusHours) || 0);
+    if (profile.hardcorePercent !== undefined) updates.hardcorePercent = Math.min(100, Math.max(0, Math.round(Number(profile.hardcorePercent) || 0)));
+    if (profile.streakDays !== undefined) updates.streakDays = Math.max(0, Math.floor(Number(profile.streakDays) || 0));
+  }
 
   try {
     await setDoc(memberRef, updates, { merge: true });
@@ -678,13 +830,17 @@ export async function sendRoomMessage(
 /**
  * Send an encouraging accountability nudge to an idle member
  */
-export async function sendRoomNudge(code: string, targetName: string): Promise<void> {
+export async function sendRoomNudge(
+  code: string,
+  targetName: string,
+  reason: 'idle' | 'break-overtime' = 'idle'
+): Promise<void> {
   const senderName = getCurrentUserName();
-  await sendRoomMessage(
-    code,
-    `👋 ${senderName} nudged ${targetName}: Time to start focusing!`,
-    'nudge'
-  );
+  const text =
+    reason === 'break-overtime'
+      ? `☕ ${senderName} nudged ${targetName}: Break time's up — back to focus!`
+      : `👋 ${senderName} nudged ${targetName}: Time to start focusing!`;
+  await sendRoomMessage(code, text, 'nudge');
 }
 
 /**

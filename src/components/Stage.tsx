@@ -1,5 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { AnimatePresence, motion, useMotionValue, type Variants } from 'framer-motion';
 import { Icon, FlameIcon } from './Icons';
+import { DockMagItem } from './DockMagnify';
+import { useDopamine } from './DopamineProvider';
 import type { Settings, ModeKey, TimerPhase, Task, TimerStatus } from '../types';
 import { fmtClock, dayKey, hashStr } from '../lib/utils';
 import { t } from '../lib/i18n';
@@ -10,6 +13,27 @@ import { FlipClockDigits } from './FlipClockDigits';
 import type { PomodoroPreset } from '../lib/presets';
 import { resolveTallyEmojis } from '../lib/tallyThemes';
 import type { StudyRoom, RoomMember } from '../lib/studyRooms';
+import { formatTemperature, type WeatherSummary } from '../lib/weatherEngine';
+import type { SeasonLevelSummary } from '../lib/levelEngine';
+import {
+  ALL_TOOL_WINDOW_IDS,
+  TOOL_WINDOW_META,
+  type DesktopWindowsState,
+  type ToolWindowId,
+} from '../lib/windowManager';
+import { SpaceExperience } from './SpaceExperience';
+import type { RoomSpace } from '../lib/spacesCatalog';
+import {
+  ZEN_PILL_AUTO_HIDE_MS,
+  type SpaceAudioBlocker,
+} from '../lib/spacesExperience';
+import {
+  ROOM_CLUSTER_IDLE_HIDE_MS,
+  getLeftDockIndicators,
+  readLeftDockCollapsed,
+  shouldKeepRoomClusterExpanded,
+  writeLeftDockCollapsed,
+} from '../lib/dockState';
 
 interface StageProps {
   settings: Settings;
@@ -56,14 +80,36 @@ interface StageProps {
   roomUnreadCount?: number;
   activeRoom?: StudyRoom | null;
   roomMembers?: RoomMember[];
-  sprintCountdownSec?: number;
-  studyBotOpen?: boolean;
-  onOpenStudyBot?: () => void;
   calculatorOpen?: boolean;
   onOpenCalculator?: () => void;
   todoOpen?: boolean;
   onOpenTodo?: () => void;
+  weatherOpen?: boolean;
+  onOpenWeather?: () => void;
+  studyTubeOpen?: boolean;
+  onOpenStudyTube?: () => void;
+  pdfStudioOpen?: boolean;
+  onOpenPdfStudio?: () => void;
+  weatherSummary?: WeatherSummary | null;
+  desktopWindows?: DesktopWindowsState;
+  focusedToolWindow?: ToolWindowId | null;
+  onDockWindowClick?: (id: ToolWindowId) => void;
+  roomChatOpen?: boolean;
+  onOpenRoomChat?: () => void;
   onRequestQuitHardcore?: () => void;
+  seasonLevel?: SeasonLevelSummary;
+  activeRoomSpace?: RoomSpace | null;
+  onSelectSpace?: (space: RoomSpace | null) => Promise<void> | void;
+  spaceMuted?: boolean;
+  spaceVolume?: number;
+  spaceAudioBlockedBy?: SpaceAudioBlocker;
+  onPauseBlockingAudio?: () => void;
+  spacePlaybackSample?: { currentTime: number; duration: number };
+  onSyncSpacePosition?: (seconds: number, duration?: number) => Promise<void> | void;
+  onToggleSpaceMuted?: () => void;
+  onChangeSpaceVolume?: (vol: number) => void;
+  onToast?: (msg: string, type?: 'err' | '') => void;
+  isHost?: boolean;
 }
 
 export const Stage: React.FC<StageProps> = ({
@@ -101,25 +147,154 @@ export const Stage: React.FC<StageProps> = ({
   roomUnreadCount = 0,
   activeRoom = null,
   roomMembers = [],
-  sprintCountdownSec = 0,
-  studyBotOpen = false,
-  onOpenStudyBot,
   calculatorOpen = false,
   onOpenCalculator,
   todoOpen = false,
   onOpenTodo,
+  weatherOpen = false,
+  onOpenWeather,
+  studyTubeOpen = false,
+  onOpenStudyTube,
+  pdfStudioOpen = false,
+  onOpenPdfStudio,
+  weatherSummary = null,
+  desktopWindows,
+  focusedToolWindow = null,
+  onDockWindowClick,
+  roomChatOpen = false,
+  onOpenRoomChat,
   onRequestQuitHardcore,
+  seasonLevel,
+  activeRoomSpace = null,
+  onSelectSpace,
+  spaceMuted = true,
+  spaceVolume = 35,
+  spaceAudioBlockedBy = null,
+  onPauseBlockingAudio,
+  spacePlaybackSample,
+  onSyncSpacePosition,
+  onToggleSpaceMuted,
+  onChangeSpaceVolume,
+  onToast,
+  isHost = false,
 }) => {
+  const {
+    stats: dopamineStats,
+    levelInfo,
+    liveCombo,
+    soundJuiceEnabled,
+    keystrokesEnabled,
+    toggleSoundJuice,
+    toggleKeystrokes,
+    triggerUiClick,
+    triggerModeShift,
+  } = useDopamine();
+
+  const leftDockMouseX = useMotionValue(Number.POSITIVE_INFINITY);
+  const rightDockMouseX = useMotionValue(Number.POSITIVE_INFINITY);
+
   const [now, setNow] = useState(new Date());
   const [isEditingLabel, setIsEditingLabel] = useState(false);
   const [customLabel, setCustomLabel] = useState('');
   const [isFs, setIsFs] = useState(false);
   const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [zenPillVisible, setZenPillVisible] = useState(true);
+  const [leftDockCollapsed, setLeftDockCollapsed] = useState<boolean>(() => readLeftDockCollapsed());
+  const [leftDockPulseKey, setLeftDockPulseKey] = useState(0);
+  const [roomClusterHovered, setRoomClusterHovered] = useState(false);
+  const [roomClusterPinned, setRoomClusterPinned] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   const toolsRef = useRef<HTMLDivElement>(null);
+  const roomClusterRef = useRef<HTMLDivElement>(null);
+  const roomClusterTimerRef = useRef<number | null>(null);
+  const zenHideTimerRef = useRef<number | null>(null);
+  const zenPillPinnedRef = useRef(false);
 
   const lang = settings.language || 'en';
+
+  // Zen mode exit pill: auto-hide after 10 seconds of inactivity, reveal on hover / touch / keypress
+  useEffect(() => {
+    const clearTimer = () => {
+      if (zenHideTimerRef.current !== null) {
+        window.clearTimeout(zenHideTimerRef.current);
+        zenHideTimerRef.current = null;
+      }
+    };
+
+    if (!zenMode) {
+      clearTimer();
+      zenPillPinnedRef.current = false;
+      setZenPillVisible(true);
+      return;
+    }
+
+    const scheduleHide = () => {
+      clearTimer();
+      if (zenPillPinnedRef.current) return;
+      zenHideTimerRef.current = window.setTimeout(() => {
+        if (!zenPillPinnedRef.current) {
+          setZenPillVisible(false);
+        }
+      }, ZEN_PILL_AUTO_HIDE_MS);
+    };
+
+    const reveal = () => {
+      setZenPillVisible(true);
+      scheduleHide();
+    };
+
+    setZenPillVisible(true);
+    scheduleHide();
+
+    window.addEventListener('pointermove', reveal, { passive: true });
+    window.addEventListener('touchstart', reveal, { passive: true });
+    window.addEventListener('pointerdown', reveal, { passive: true });
+    window.addEventListener('keydown', reveal);
+
+    return () => {
+      clearTimer();
+      window.removeEventListener('pointermove', reveal);
+      window.removeEventListener('touchstart', reveal);
+      window.removeEventListener('pointerdown', reveal);
+      window.removeEventListener('keydown', reveal);
+    };
+  }, [zenMode]);
+
+  // Auto-hide study room stage pill when not in use (briefly peeks on join, then tucks into subtle dot)
+  useEffect(() => {
+    if (roomClusterTimerRef.current !== null) {
+      window.clearTimeout(roomClusterTimerRef.current);
+      roomClusterTimerRef.current = null;
+    }
+    if (!activeRoom) {
+      setRoomClusterPinned(false);
+      setRoomClusterHovered(false);
+      return;
+    }
+    setRoomClusterPinned(true);
+    roomClusterTimerRef.current = window.setTimeout(() => {
+      setRoomClusterPinned(false);
+    }, ROOM_CLUSTER_IDLE_HIDE_MS);
+    return () => {
+      if (roomClusterTimerRef.current !== null) {
+        window.clearTimeout(roomClusterTimerRef.current);
+        roomClusterTimerRef.current = null;
+      }
+    };
+  }, [activeRoom?.code]);
+
+  // Collapse pinned room pill on outside pointer tap
+  useEffect(() => {
+    if (!roomClusterPinned) return;
+    const handleOutside = (e: PointerEvent) => {
+      if (roomClusterRef.current && !roomClusterRef.current.contains(e.target as Node)) {
+        setRoomClusterPinned(false);
+      }
+    };
+    window.addEventListener('pointerdown', handleOutside);
+    return () => window.removeEventListener('pointerdown', handleOutside);
+  }, [roomClusterPinned]);
 
   // Update clock every second
   useEffect(() => {
@@ -367,6 +542,89 @@ export const Stage: React.FC<StageProps> = ({
     streakGoalMet && settings.timer.showStreak && !zenMode;
   const animDisabled = settings.appearance.animation === 'off';
 
+  const leftDockAnyToolOpen = desktopWindows
+    ? ALL_TOOL_WINDOW_IDS.some(
+        id =>
+          desktopWindows.windows[id]?.isOpen &&
+          (id !== 'roomChat' || !!currentRoomCode)
+      )
+    : Boolean(notesOpen || calculatorOpen || todoOpen || weatherOpen || studyTubeOpen || pdfStudioOpen);
+
+  const leftDockIndicators = getLeftDockIndicators({
+    anySoundPlaying: (settings.sounds?.active?.length ?? 0) > 0,
+    musicPlaying: Boolean(settings.music?.playing),
+    hasOpenTools: leftDockAnyToolOpen,
+    roomUnreadCount,
+  });
+
+  const handleToggleLeftDock = () => {
+    triggerUiClick();
+    leftDockMouseX.set(Number.POSITIVE_INFINITY);
+    setLeftDockCollapsed(prev => {
+      const next = !prev;
+      writeLeftDockCollapsed(next);
+      if (next) {
+        setToolsMenuOpen(false);
+        setMobileMoreOpen(false);
+      }
+      return next;
+    });
+    setLeftDockPulseKey(k => k + 1);
+  };
+
+  const leftDockTrayVariants: Variants = {
+    hidden: animDisabled
+      ? { opacity: 0 }
+      : { opacity: 0, x: -20, scale: 0.88 },
+    visible: animDisabled
+      ? { opacity: 1, transition: { duration: 0 } }
+      : {
+          opacity: 1,
+          x: 0,
+          scale: 1,
+          transition: {
+            type: 'spring',
+            stiffness: 430,
+            damping: 27,
+            staggerChildren: 0.032,
+            delayChildren: 0.02,
+          },
+        },
+    exit: animDisabled
+      ? { opacity: 0, transition: { duration: 0 } }
+      : {
+          opacity: 0,
+          x: -24,
+          scale: 0.84,
+          transition: {
+            duration: 0.19,
+            ease: [0.32, 0.72, 0, 1],
+            staggerChildren: 0.016,
+            staggerDirection: -1,
+          },
+        },
+  };
+
+  const leftDockItemVariants: Variants = {
+    hidden: animDisabled ? { opacity: 0 } : { opacity: 0, x: -16, scale: 0.72 },
+    visible: animDisabled
+      ? { opacity: 1, transition: { duration: 0 } }
+      : {
+          opacity: 1,
+          x: 0,
+          scale: 1,
+          transition: { type: 'spring', stiffness: 490, damping: 24 },
+        },
+    exit: animDisabled
+      ? { opacity: 0, transition: { duration: 0 } }
+      : {
+          opacity: 0,
+          x: -14,
+          scale: 0.72,
+          transition: { duration: 0.13 },
+        },
+  };
+
   const renderClockStreakIndicator = () => {
     if (!showClockStreakIndicator) return null;
     const goalMetLabel =
@@ -404,7 +662,7 @@ export const Stage: React.FC<StageProps> = ({
   return (
     <main className="stage" id="stage">
       {/* Top Left Brand Wordmark — typographic PEAKUS.COM only */}
-      {settings.appearance.showLogo && !zenMode && (
+      {settings.appearance.showLogo && mode !== 'spaces' && !zenMode && (
         <div className="logo fadeable" id="logo" aria-hidden="true">
           <span className="logo-wordmark">
             PEAKUS<span className="logo-tld">.COM</span>
@@ -412,58 +670,203 @@ export const Stage: React.FC<StageProps> = ({
         </div>
       )}
 
-      {/* Subtle Live Room Pill on Stage */}
-      {!zenMode && activeRoom && (
-        <button
-          type="button"
-          className="stage-room-pill fadeable"
-          data-testid="stageRoomPill"
-          onClick={onOpenRooms}
-          aria-label={`Active study room: ${activeRoom.name}`}
-        >
-          <span className="stage-room-dot" aria-hidden="true" />
-          <span className="stage-room-name">{activeRoom.name}</span>
-          <span className="stage-room-meta">
-            {sprintCountdownSec > 0
-              ? `🚀 Sprint ${sprintCountdownSec}s`
-              : `${roomMembers.filter(m => m.status === 'focusing').length || roomMembers.length} focusing`}
-          </span>
-          {roomUnreadCount > 0 && (
-            <span className="stage-room-unread">
-              {roomUnreadCount > 99 ? '99+' : roomUnreadCount}
-            </span>
-          )}
-        </button>
-      )}
+      {/* Top-Left Live Room Pill — auto-tucks into a subtle quiet dot when idle, expands on hover/tap */}
+      {!zenMode && mode !== 'spaces' && activeRoom && (() => {
+        const focusingCount =
+          roomMembers.filter(m => m.status === 'focusing').length || roomMembers.length;
+        const expanded = shouldKeepRoomClusterExpanded({
+          hasActiveRoom: Boolean(activeRoom),
+          isHoveredOrFocused: roomClusterHovered,
+          roomChatOpen,
+          unreadCount: roomUnreadCount,
+          pinnedOpen: roomClusterPinned,
+        });
+        const scheduleHideCluster = () => {
+          if (roomClusterTimerRef.current !== null) {
+            window.clearTimeout(roomClusterTimerRef.current);
+          }
+          roomClusterTimerRef.current = window.setTimeout(() => {
+            setRoomClusterPinned(false);
+          }, ROOM_CLUSTER_IDLE_HIDE_MS);
+        };
+        const showLogoOffset = settings.appearance.showLogo;
+
+        return (
+          <div
+            ref={roomClusterRef}
+            className={`stage-room-cluster fadeable ${expanded ? 'is-expanded' : 'is-idle'} ${
+              showLogoOffset ? '' : 'no-logo'
+            }`.trim()}
+            onMouseEnter={() => {
+              if (roomClusterTimerRef.current !== null) {
+                window.clearTimeout(roomClusterTimerRef.current);
+                roomClusterTimerRef.current = null;
+              }
+              setRoomClusterHovered(true);
+            }}
+            onMouseLeave={() => {
+              setRoomClusterHovered(false);
+              scheduleHideCluster();
+            }}
+          >
+            <AnimatePresence mode="wait" initial={false}>
+              {!expanded ? (
+                <motion.button
+                  key="roomCompact"
+                  type="button"
+                  className="stage-room-compact-pill"
+                  data-testid="stageRoomCompactBtn"
+                  initial={animDisabled ? false : { opacity: 0, scale: 0.85 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={animDisabled ? undefined : { opacity: 0, scale: 0.85 }}
+                  transition={animDisabled ? { duration: 0 } : { duration: 0.16 }}
+                  onClick={() => {
+                    triggerUiClick();
+                    setRoomClusterPinned(true);
+                    scheduleHideCluster();
+                  }}
+                  aria-label={`Show active study room controls (${activeRoom.name})`}
+                  title={`${activeRoom.name} · ${focusingCount} focusing (tap or hover)`}
+                >
+                  <span className="stage-room-dot" aria-hidden="true" />
+                  <span className="stage-room-compact-count">{focusingCount}</span>
+                </motion.button>
+              ) : (
+                <motion.div
+                  key="roomExpanded"
+                  className="stage-room-expanded-row"
+                  initial={animDisabled ? false : { opacity: 0, x: -10, scale: 0.94 }}
+                  animate={{ opacity: 1, x: 0, scale: 1 }}
+                  exit={animDisabled ? undefined : { opacity: 0, x: -10, scale: 0.94 }}
+                  transition={
+                    animDisabled
+                      ? { duration: 0 }
+                      : { type: 'spring', stiffness: 440, damping: 28 }
+                  }
+                >
+                  <motion.button
+                    type="button"
+                    className="stage-room-pill"
+                    data-testid="stageRoomPill"
+                    whileHover={animDisabled ? undefined : { scale: 1.03, y: -1 }}
+                    whileTap={animDisabled ? undefined : { scale: 0.95 }}
+                    onClick={() => {
+                      triggerUiClick();
+                      onOpenRooms?.();
+                    }}
+                    aria-label={`Active study room: ${activeRoom.name}`}
+                  >
+                    <span className="stage-room-dot" aria-hidden="true" />
+                    <span className="stage-room-name">{activeRoom.name}</span>
+                    <span className="stage-room-meta">{focusingCount} focusing</span>
+                    {roomUnreadCount > 0 && (
+                      <span className="stage-room-unread">
+                        {roomUnreadCount > 99 ? '99+' : roomUnreadCount}
+                      </span>
+                    )}
+                  </motion.button>
+
+                  {onOpenRoomChat && (
+                    <motion.button
+                      type="button"
+                      className={`stage-room-chat-btn ${roomChatOpen ? 'is-open' : ''}`}
+                      data-testid="stageRoomChatBtn"
+                      whileHover={animDisabled ? undefined : { scale: 1.05, y: -1 }}
+                      whileTap={animDisabled ? undefined : { scale: 0.93 }}
+                      onClick={() => {
+                        triggerUiClick();
+                        onOpenRoomChat();
+                      }}
+                      aria-label="Open small Room Chat window"
+                      aria-pressed={roomChatOpen}
+                      title="Open small Room Chat window"
+                    >
+                      <Icon name="messageSquare" />
+                      <span>Chat</span>
+                    </motion.button>
+                  )}
+                </motion.div>
+              )}
+            </AnimatePresence>
+          </div>
+        );
+      })()}
 
       {/* Top Right Quote */}
-      {settings.quotes.show && mode !== 'ambient' && !zenMode && (
+      {settings.quotes.show && mode !== 'ambient' && mode !== 'spaces' && !zenMode && (
         <p
-          className={`quote fadeable ${settings.quotes.toxicMotivation ? 'toxic' : ''}`.trim()}
+          className={`quote fadeable max-md:text-[11px] max-md:max-w-[160px] max-md:truncate ${settings.quotes.toxicMotivation ? 'toxic' : ''}`.trim()}
           id="quote"
         >
           “{getQuote()}”
           {settings.quotes.godMode && (
-            <span className="quote-god-sub" data-testid="quoteGodSub">
+            <span className="quote-god-sub hidden md:inline" data-testid="quoteGodSub">
               {GOD_MODE_QUOTE_TAG}
             </span>
           )}
         </p>
       )}
 
-      {/* Ambient Movable / Corner Timer */}
-      {mode === 'ambient' && (
-        <AmbientTimer
-          timerState={timerState}
-          onToggleTimer={onToggleTimer}
-          onResetTimer={onResetTimer}
-          onSkipTimer={onSkipTimer}
-          onRequestQuitHardcore={onRequestQuitHardcore}
-          lang={lang}
-          settings={settings}
-          zenMode={zenMode}
-        />
-      )}
+      {/* Ambient Movable / Corner Timer & Distraction-free Study Space */}
+      <AnimatePresence>
+        {mode === 'ambient' && (
+          <AmbientTimer
+            key="ambient-timer"
+            timerState={timerState}
+            onToggleTimer={onToggleTimer}
+            onResetTimer={onResetTimer}
+            onSkipTimer={onSkipTimer}
+            onRequestQuitHardcore={onRequestQuitHardcore}
+            lang={lang}
+            settings={settings}
+            zenMode={zenMode}
+          />
+        )}
+        {mode === 'spaces' && (
+          <SpaceExperience
+            key="space-experience"
+            settings={settings}
+            onUpdateSettings={onUpdateSettings}
+            timerState={timerState}
+            onToggleTimer={onToggleTimer}
+            onResetTimer={onResetTimer}
+            onSkipTimer={onSkipTimer}
+            onSetPhase={onSetPhase}
+            onOpenTasks={onOpenTasks}
+            onOpenSounds={onOpenSounds}
+            onOpenNotes={onOpenNotes}
+            onOpenMusic={onOpenMusic}
+            onOpenSettings={onOpenSettings}
+            onOpenThemes={onOpenThemes}
+            onOpenCalculator={onOpenCalculator}
+            onOpenTodo={onOpenTodo}
+            onOpenWeather={onOpenWeather}
+            onOpenStudyTube={onOpenStudyTube}
+            onOpenPdfStudio={onOpenPdfStudio}
+            onOpenRooms={onOpenRooms}
+            currentRoomCode={currentRoomCode}
+            activeRoom={activeRoom}
+            roomMembers={roomMembers}
+            activeRoomSpace={activeRoomSpace}
+            onSelectSpace={onSelectSpace || (() => {})}
+            spaceMuted={spaceMuted}
+            spaceVolume={spaceVolume}
+            spaceAudioBlockedBy={spaceAudioBlockedBy}
+            onPauseBlockingAudio={onPauseBlockingAudio}
+            spacePlaybackSample={spacePlaybackSample}
+            onSyncSpacePosition={onSyncSpacePosition}
+            onToggleSpaceMuted={onToggleSpaceMuted || (() => {})}
+            onChangeSpaceVolume={onChangeSpaceVolume || (() => {})}
+            onToast={onToast || (() => {})}
+            isHost={isHost}
+            isFs={isFs}
+            onToggleFs={toggleFullscreen}
+            onSwitchMode={(newMode: ModeKey) => {
+              onUpdateSettings({ ...settings, mode: newMode }, 'mode');
+            }}
+          />
+        )}
+      </AnimatePresence>
 
       {/* Center Section */}
       <section
@@ -472,107 +875,164 @@ export const Stage: React.FC<StageProps> = ({
         data-mode={mode}
         aria-label="Clock and timer"
       >
-        {mode === 'home' && (
-          <>
-            {settings.clock.greetings && (
-              <div id="labelWrap">
-                <h1 className="label" id="label">
-                  {getGreeting(now)}
-                </h1>
+        <AnimatePresence mode="wait" initial={false}>
+          {mode === 'home' && (
+            <motion.div
+              key="mode-home"
+              className="mode-stage-view"
+              data-testid="stageViewHome"
+              initial={animDisabled ? false : { opacity: 0, y: 14, scale: 0.975 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={animDisabled ? undefined : { opacity: 0, y: -12, scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 410, damping: 30, mass: 0.8 }}
+            >
+              {settings.clock.greetings && (
+                <div id="labelWrap">
+                  <h1 className="label" id="label">
+                    {getGreeting(now)}
+                  </h1>
+                </div>
+              )}
+              <div id="clockWrap">
+                <div
+                  className={`clock style-${settings.clock.style} ${
+                    settings.clock.flip ? 'flip' : ''
+                  }`}
+                  aria-label={`Time ${tp.main}`}
+                >
+                  {renderDigits(tp.main, settings.clock.flip)}
+                  {tp.secs && (
+                    <span className="secs">
+                      {renderDigits(tp.secs, settings.clock.flip)}
+                    </span>
+                  )}
+                  {tp.ampm && settings.clock.format === '12' && (
+                    <span className="ampm">{tp.ampm}</span>
+                  )}
+                </div>
+                {renderClockStreakIndicator()}
               </div>
-            )}
-            <div id="clockWrap">
-              <div
-                className={`clock style-${settings.clock.style} ${
-                  settings.clock.flip ? 'flip' : ''
-                }`}
-                aria-label={`Time ${tp.main}`}
-              >
-                {renderDigits(tp.main, settings.clock.flip)}
-                {tp.secs && (
-                  <span className="secs">
-                    {renderDigits(tp.secs, settings.clock.flip)}
+              {settings.clock.date && (
+                <div className="date-line" id="dateLine">
+                  {getDateLine(now)}
+                </div>
+              )}
+              {/* Live Weather Glance on Home Screen */}
+              {weatherSummary && (
+                <motion.button
+                  type="button"
+                  className="home-weather-chip fadeable"
+                  whileHover={animDisabled ? undefined : { scale: 1.03, y: -2 }}
+                  whileTap={animDisabled ? undefined : { scale: 0.95 }}
+                  onClick={() => {
+                    triggerUiClick();
+                    onOpenWeather?.();
+                  }}
+                  title="Click to view full weather forecast & climate metrics (W)"
+                  aria-label={`Weather in ${weatherSummary.location.name}: ${weatherSummary.conditionDesc}, ${formatTemperature(weatherSummary.temperature, weatherSummary.tempUnit)}`}
+                >
+                  <span className="hw-icon" aria-hidden="true">
+                    <Icon name="sunCloud" />
                   </span>
-                )}
-                {tp.ampm && settings.clock.format === '12' && (
-                  <span className="ampm">{tp.ampm}</span>
-                )}
-              </div>
-              {renderClockStreakIndicator()}
-            </div>
-            {settings.clock.date && (
-              <div className="date-line" id="dateLine">
-                {getDateLine(now)}
-              </div>
-            )}
-          </>
-        )}
+                  <span className="hw-temp">
+                    {formatTemperature(weatherSummary.temperature, weatherSummary.tempUnit)}
+                  </span>
+                  <span className="hw-sep" aria-hidden="true">·</span>
+                  <span className="hw-desc">{weatherSummary.conditionDesc}</span>
+                  <span className="hw-sep" aria-hidden="true">·</span>
+                  <span className="hw-city">{weatherSummary.location.name}</span>
+                </motion.button>
+              )}
+            </motion.div>
+          )}
 
-        {mode === 'focus' && (
-          <>
-            {/* Activity Label */}
-            {!zenMode && (
-              <div id="labelWrap">
-                {isEditingLabel ? (
-                  <input
-                    className="label-input"
-                    autoFocus
-                    value={customLabel}
-                    onChange={e => setCustomLabel(e.target.value)}
-                    onBlur={handleLabelCommit}
-                    onKeyDown={e => {
-                      if (e.key === 'Enter') handleLabelCommit();
-                      if (e.key === 'Escape') setIsEditingLabel(false);
-                    }}
-                  />
-                ) : timerState.phase === 'focus' ? (
-                  <button
-                    className="label"
-                    title="Click to edit activity title"
-                    onClick={() => {
-                      setCustomLabel(getActivityLabel());
-                      setIsEditingLabel(true);
-                    }}
-                  >
-                    {getActivityLabel()}
-                  </button>
-                ) : (
-                  <h1 className="label">{getActivityLabel()}</h1>
-                )}
-              </div>
-            )}
+          {mode === 'focus' && (
+            <motion.div
+              key="mode-focus"
+              className="mode-stage-view"
+              data-testid="stageViewFocus"
+              initial={animDisabled ? false : { opacity: 0, y: 14, scale: 0.975 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={animDisabled ? undefined : { opacity: 0, y: -12, scale: 0.98 }}
+              transition={{ type: 'spring', stiffness: 410, damping: 30, mass: 0.8 }}
+            >
+              {/* Activity Label */}
+              {!zenMode && (
+                <div id="labelWrap">
+                  {isEditingLabel ? (
+                    <input
+                      className="label-input"
+                      autoFocus
+                      value={customLabel}
+                      onChange={e => setCustomLabel(e.target.value)}
+                      onBlur={handleLabelCommit}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter') handleLabelCommit();
+                        if (e.key === 'Escape') setIsEditingLabel(false);
+                      }}
+                    />
+                  ) : timerState.phase === 'focus' ? (
+                    <motion.button
+                      type="button"
+                      className="label"
+                      whileTap={animDisabled ? undefined : { scale: 0.96 }}
+                      title="Click to edit activity title"
+                      onClick={() => {
+                        triggerUiClick();
+                        setCustomLabel(getActivityLabel());
+                        setIsEditingLabel(true);
+                      }}
+                    >
+                      {getActivityLabel()}
+                    </motion.button>
+                  ) : (
+                    <h1 className="label">{getActivityLabel()}</h1>
+                  )}
+                </div>
+              )}
 
-            {/* Phase Switch (Pomodoro) — kept stable in layout to prevent vertical jumps */}
-            {pomo && !zenMode && (
-              <div
-                className={`phase-switch fadeable ${timerState.status === 'running' ? 'is-running' : ''}`}
-                id="phaseSwitch"
-                role="group"
-                aria-label="Timer phase"
-              >
-                <button
-                  type="button"
-                  aria-pressed={timerState.phase === 'focus'}
-                  onClick={() => onSetPhase('focus')}
+              {/* Phase Switch (Pomodoro) with animated spring indicator */}
+              {pomo && !zenMode && (
+                <div
+                  className={`phase-switch fadeable ${timerState.status === 'running' ? 'is-running' : ''}`}
+                  id="phaseSwitch"
+                  role="group"
+                  aria-label="Timer phase"
                 >
-                  {t('phaseFocus', lang)}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={timerState.phase === 'short'}
-                  onClick={() => onSetPhase('short')}
-                >
-                  {t('phaseShort', lang)}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={timerState.phase === 'long'}
-                  onClick={() => onSetPhase('long')}
-                >
-                  {t('phaseLong', lang)}
-                </button>
-              </div>
-            )}
+                  {(
+                    [
+                      { key: 'focus', label: t('phaseFocus', lang) },
+                      { key: 'short', label: t('phaseShort', lang) },
+                      { key: 'long', label: t('phaseLong', lang) },
+                    ] as const
+                  ).map(opt => {
+                    const active = timerState.phase === opt.key;
+                    return (
+                      <motion.button
+                        key={opt.key}
+                        type="button"
+                        className={active ? 'is-active' : ''}
+                        aria-pressed={active}
+                        whileTap={animDisabled ? undefined : { scale: 0.93 }}
+                        onClick={() => {
+                          triggerUiClick();
+                          onSetPhase(opt.key);
+                        }}
+                      >
+                        {active && !animDisabled && (
+                          <motion.span
+                            layoutId="timerPhaseActivePill"
+                            className="phase-active-pill"
+                            transition={{ type: 'spring', stiffness: 460, damping: 32 }}
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="switch-btn-content">{opt.label}</span>
+                      </motion.button>
+                    );
+                  })}
+                </div>
+              )}
 
             {/* Session Tallies (Clean unboxed emojis / dots / numbers) */}
             {pomo && settings.timer.tallies !== 'none' && !zenMode && (() => {
@@ -749,40 +1209,55 @@ export const Stage: React.FC<StageProps> = ({
 
             {/* Minimal Controls Row matching fwocus: [ Start / Pause ] + [ Reset ] (+ [ Skip ] when active) */}
             <div className="controls fadeable" id="controls">
-              <button
+              <motion.button
                 type="button"
                 className={`ctl-pill ${timerState.status === 'running' ? 'running' : ''} ${pauseLocked ? 'locked' : ''}`}
                 id="btnToggle"
                 aria-label={primaryCtaLabel}
                 aria-disabled={pauseLocked}
+                whileHover={animDisabled || pauseLocked ? undefined : { scale: 1.04, y: -1 }}
+                whileTap={animDisabled || pauseLocked ? undefined : { scale: 0.93 }}
+                transition={{ type: 'spring', stiffness: 460, damping: 28 }}
                 title={
                   pauseLocked
                     ? `${t('hardcoreMode', lang)}: Pausing disabled`
                     : `${primaryCtaLabel} (Space)`
                 }
-                onClick={onToggleTimer}
+                onClick={() => {
+                  triggerUiClick();
+                  onToggleTimer();
+                }}
               >
                 <span>{primaryCtaLabel}</span>
-              </button>
+              </motion.button>
 
-              <button
+              <motion.button
                 type="button"
                 className="ctl-icon"
                 id="btnReset"
                 aria-label={t('reset', lang)}
+                whileHover={animDisabled ? undefined : { scale: 1.07, rotate: -15 }}
+                whileTap={animDisabled ? undefined : { scale: 0.9, rotate: -45 }}
+                transition={{ type: 'spring', stiffness: 460, damping: 26 }}
                 title={`${t('reset', lang)} (R)`}
-                onClick={onResetTimer}
+                onClick={() => {
+                  triggerUiClick();
+                  onResetTimer();
+                }}
               >
                 <Icon name="reset" />
-              </button>
+              </motion.button>
 
               {showSkipBtn && (
-                <button
+                <motion.button
                   type="button"
                   className={`ctl-icon ${hardcoreMode ? 'locked' : ''}`}
                   id="btnSkip"
                   aria-label={t('skip', lang)}
                   aria-disabled={hardcoreMode}
+                  whileHover={animDisabled || hardcoreMode ? undefined : { scale: 1.07 }}
+                  whileTap={animDisabled || hardcoreMode ? undefined : { scale: 0.9 }}
+                  transition={{ type: 'spring', stiffness: 460, damping: 26 }}
                   title={
                     hardcoreMode
                       ? `${t('hardcoreMode', lang)}: Skipping disabled`
@@ -792,91 +1267,234 @@ export const Stage: React.FC<StageProps> = ({
                         : t('finish', lang)
                       : t('skipToFocus', lang)
                   }
-                  onClick={onSkipTimer}
+                  onClick={() => {
+                    triggerUiClick();
+                    onSkipTimer();
+                  }}
                 >
                   <Icon name="skip" />
-                </button>
+                </motion.button>
               )}
             </div>
-          </>
-        )}
+            </motion.div>
+          )}
+        </AnimatePresence>
       </section>
 
-      {/* Corner Left Navigation — clean circular frosted glass icons */}
-      {!zenMode && (
-        <nav className="corner left fadeable" aria-label="Tools">
-          <button
+      {/* Corner Left Navigation — retractable bottom-left frosted glass dock with spring animations */}
+      {!zenMode && mode !== 'spaces' && (
+        <nav
+          className={`corner left fadeable ${leftDockCollapsed ? 'is-collapsed' : 'is-expanded'}`}
+          aria-label="Tools"
+          onPointerMove={e => {
+            if (!leftDockCollapsed && e.pointerType === 'mouse' && !animDisabled) {
+              leftDockMouseX.set(e.clientX);
+            }
+          }}
+          onPointerLeave={() => leftDockMouseX.set(Number.POSITIVE_INFINITY)}
+        >
+          <motion.button
             type="button"
-            className={`ib has-tip ${soundsOpen ? 'active' : ''}`}
-            id="btnSounds"
-            aria-label={t('sounds', lang)}
-            aria-expanded={soundsOpen}
-            onClick={() => {
-              setMobileMoreOpen(false);
-              setToolsMenuOpen(false);
-              onOpenSounds();
-            }}
+            id="btnLeftDockToggle"
+            data-testid="leftDockToggleBtn"
+            className={`ib has-tip left-dock-toggle ${leftDockCollapsed ? 'is-collapsed' : 'is-expanded'} ${
+              leftDockCollapsed && leftDockIndicators.hasAny ? 'has-activity' : ''
+            }`}
+            aria-expanded={!leftDockCollapsed}
+            aria-controls="leftDockTray"
+            aria-label={leftDockCollapsed ? 'Expand tools bar' : 'Retract tools bar'}
+            whileHover={animDisabled ? undefined : { scale: 1.07, y: -1 }}
+            whileTap={animDisabled ? undefined : { scale: 0.9 }}
+            transition={animDisabled ? { duration: 0 } : { type: 'spring', stiffness: 480, damping: 26 }}
+            onClick={handleToggleLeftDock}
           >
-            <Icon name="music" />
-            <span className="tip">{t('sounds', lang)} (M)</span>
-          </button>
+            {!animDisabled && leftDockPulseKey > 0 && (
+              <motion.span
+                key={leftDockPulseKey}
+                className="left-dock-toggle-pulse"
+                initial={{ opacity: 0.7, scale: 0.7 }}
+                animate={{ opacity: 0, scale: 1.65 }}
+                transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+                aria-hidden="true"
+              />
+            )}
+            <motion.span
+              className="left-dock-chevron"
+              aria-hidden="true"
+              initial={false}
+              animate={{ rotate: leftDockCollapsed ? 0 : 180 }}
+              transition={animDisabled ? { duration: 0 } : { type: 'spring', stiffness: 440, damping: 24 }}
+            >
+              <svg
+                width="18"
+                height="18"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              >
+                <path d="m9 6 6 6-6 6" />
+              </svg>
+            </motion.span>
+            {leftDockCollapsed && leftDockIndicators.hasActiveAudio && (
+              <span className="left-dock-audio-dot" aria-hidden="true" />
+            )}
+            {leftDockCollapsed && leftDockIndicators.unreadCount > 0 && (
+              <span className="rooms-unread-badge">
+                {leftDockIndicators.unreadCount > 99 ? '99+' : leftDockIndicators.unreadCount}
+              </span>
+            )}
+            {leftDockCollapsed && leftDockIndicators.hasOpenTools && leftDockIndicators.unreadCount === 0 && (
+              <span className="dock-indicator-dot tools-master-dot is-active" aria-hidden="true" />
+            )}
+            <span className="tip">
+              {leftDockCollapsed ? 'Show tools (>)' : 'Retract tools (<)'}
+            </span>
+          </motion.button>
 
-          <button
-            type="button"
-            className={`ib has-tip ${tasksOpen ? 'active' : ''}`}
-            id="btnTasks"
-            aria-label={t('tasks', lang)}
-            aria-expanded={tasksOpen}
-            onClick={() => {
-              setMobileMoreOpen(false);
-              setToolsMenuOpen(false);
-              onOpenTasks();
-            }}
-          >
-            <Icon name="tasks" />
-            <span className="tip">{t('tasks', lang)} (T)</span>
-          </button>
-
-          {/* Desktop/Tablet Music icon (moves into More menu on narrow portrait mobile) */}
-          <button
-            type="button"
-            className={`ib has-tip desktop-tool ${musicOpen ? 'active' : ''} ${settings.music?.playing ? 'playing' : ''}`}
-            id="btnMusic"
-            aria-label={t('music', lang)}
-            aria-expanded={musicOpen}
-            onClick={() => {
-              setToolsMenuOpen(false);
-              onOpenMusic();
-            }}
-          >
-            <Icon name="headphones" />
-            <span className="tip">{t('music', lang)}</span>
-          </button>
-
-          {/* Unified Tools icon (collapses Notes, AI Study Bot, Calculator, and Todo List Beta) */}
-          <div className="tools-menu-wrap" ref={toolsRef}>
-            <button
+          <AnimatePresence initial={false}>
+            {!leftDockCollapsed && (
+              <motion.div
+                key="leftDockTray"
+                id="leftDockTray"
+                data-testid="leftDockTray"
+                className="left-dock-tray"
+                variants={leftDockTrayVariants}
+                initial="hidden"
+                animate="visible"
+                exit="exit"
+              >
+                <motion.div variants={leftDockItemVariants} className="left-dock-slot">
+                  <DockMagItem mouseX={leftDockMouseX} disabled={animDisabled}>
+            <motion.button
               type="button"
-              className={`ib has-tip ${toolsMenuOpen || notesOpen || studyBotOpen || calculatorOpen || todoOpen ? 'active' : ''}`}
-              id="btnTools"
-              aria-label={t('tools', lang)}
-              aria-expanded={toolsMenuOpen}
+              className={`ib has-tip ${soundsOpen ? 'active' : ''}`}
+              id="btnSounds"
+              aria-label={t('sounds', lang)}
+              aria-expanded={soundsOpen}
+              whileTap={animDisabled ? undefined : { scale: 0.9 }}
               onClick={() => {
+                triggerUiClick();
                 setMobileMoreOpen(false);
-                setToolsMenuOpen(prev => !prev);
+                setToolsMenuOpen(false);
+                onOpenSounds();
               }}
             >
-              <Icon name="tools" />
-              <span className="tip">{t('tools', lang)}</span>
-            </button>
+              <Icon name="music" />
+              <span className="tip">{t('sounds', lang)} (M)</span>
+            </motion.button>
+          </DockMagItem>
+                </motion.div>
+
+                <motion.div variants={leftDockItemVariants} className="left-dock-slot">
+          <DockMagItem mouseX={leftDockMouseX} disabled={animDisabled}>
+            <motion.button
+              type="button"
+              className={`ib has-tip ${tasksOpen ? 'active' : ''}`}
+              id="btnTasks"
+              aria-label={t('tasks', lang)}
+              aria-expanded={tasksOpen}
+              whileTap={animDisabled ? undefined : { scale: 0.9 }}
+              onClick={() => {
+                triggerUiClick();
+                setMobileMoreOpen(false);
+                setToolsMenuOpen(false);
+                onOpenTasks();
+              }}
+            >
+              <Icon name="tasks" />
+              <span className="tip">{t('tasks', lang)} (T)</span>
+            </motion.button>
+          </DockMagItem>
+                </motion.div>
+
+                <motion.div variants={leftDockItemVariants} className="left-dock-slot desktop-tool">
+          {/* Desktop/Tablet Music icon (moves into More menu on narrow portrait mobile) */}
+          <DockMagItem mouseX={leftDockMouseX} disabled={animDisabled} className="desktop-tool">
+            <motion.button
+              type="button"
+              className={`ib has-tip ${musicOpen ? 'active' : ''} ${settings.music?.playing ? 'playing' : ''}`}
+              id="btnMusic"
+              aria-label={t('music', lang)}
+              aria-expanded={musicOpen}
+              whileTap={animDisabled ? undefined : { scale: 0.9 }}
+              onClick={() => {
+                triggerUiClick();
+                setToolsMenuOpen(false);
+                onOpenMusic();
+              }}
+            >
+              <Icon name="headphones" />
+              <span className="tip">{t('music', lang)}</span>
+            </motion.button>
+          </DockMagItem>
+                </motion.div>
+
+                <motion.div variants={leftDockItemVariants} className="left-dock-slot">
+          {/* Unified Tools icon (collapses Notes, AI Study Bot, Calculator, Todo List Beta, and Weather) */}
+          <div className="tools-menu-wrap" ref={toolsRef}>
+            {(() => {
+              const anyToolOpen = desktopWindows
+                ? ALL_TOOL_WINDOW_IDS.some(
+                    id =>
+                      desktopWindows.windows[id]?.isOpen &&
+                      (id !== 'roomChat' || !!currentRoomCode)
+                  )
+                : Boolean(notesOpen || calculatorOpen || todoOpen || weatherOpen);
+              const anyToolMinimized = desktopWindows
+                ? ALL_TOOL_WINDOW_IDS.some(
+                    id =>
+                      desktopWindows.windows[id]?.isOpen &&
+                      desktopWindows.windows[id]?.isMinimized &&
+                      (id !== 'roomChat' || !!currentRoomCode)
+                  )
+                : false;
+
+              return (
+                <DockMagItem mouseX={leftDockMouseX} disabled={animDisabled}>
+                  <motion.button
+                    type="button"
+                    className={`ib has-tip ${toolsMenuOpen || anyToolOpen ? 'active' : ''}`}
+                    id="btnTools"
+                    aria-label={t('tools', lang)}
+                    aria-expanded={toolsMenuOpen}
+                    whileTap={animDisabled ? undefined : { scale: 0.9 }}
+                    onClick={() => {
+                      triggerUiClick();
+                      setMobileMoreOpen(false);
+                      setToolsMenuOpen(prev => !prev);
+                    }}
+                  >
+                    <Icon name="tools" />
+                    {anyToolOpen && (
+                      <span
+                        className={`dock-indicator-dot tools-master-dot ${
+                          anyToolMinimized ? 'is-minimized' : 'is-active'
+                        }`}
+                        data-testid="toolsDockIndicatorDot"
+                        aria-hidden="true"
+                      />
+                    )}
+                    <span className="tip">{t('tools', lang)}</span>
+                  </motion.button>
+                </DockMagItem>
+              );
+            })()}
 
             {toolsMenuOpen && (
-              <div className="tools-menu" id="toolsMenu" role="menu" aria-label={t('tools', lang)}>
+              <div
+                className="tools-menu"
+                id="toolsMenu"
+                role="menu"
+                aria-label={t('tools', lang)}
+              >
                 <button
                   type="button"
                   role="menuitem"
                   id="toolItemNotes"
-                  className={notesOpen ? 'on' : ''}
+                  className={`max-md:py-2 max-md:px-2.5 ${notesOpen ? 'on' : ''}`}
                   onClick={() => {
                     setToolsMenuOpen(false);
                     onOpenNotes();
@@ -886,36 +1504,26 @@ export const Stage: React.FC<StageProps> = ({
                     <Icon name="pencil" />
                   </span>
                   <span className="tools-copy">
-                    <span className="tools-title">{t('notes', lang)}</span>
-                    <span className="tools-sub">{t('notesDesc', lang)}</span>
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('notes', lang)}</span>
+                      {desktopWindows?.windows.notes.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.notes.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.notes.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('notesDesc', lang)}</span>
                   </span>
-                </button>
-
-                <button
-                  type="button"
-                  role="menuitem"
-                  id="toolItemStudyBot"
-                  className={studyBotOpen ? 'on' : ''}
-                  onClick={() => {
-                    setToolsMenuOpen(false);
-                    onOpenStudyBot?.();
-                  }}
-                >
-                  <span className="tools-ic">
-                    <Icon name="bot" />
-                  </span>
-                  <span className="tools-copy">
-                    <span className="tools-title">{t('studyBot', lang)}</span>
-                    <span className="tools-sub">{t('studyBotDesc', lang)}</span>
-                  </span>
-                  <kbd className="tools-kbd">B</kbd>
                 </button>
 
                 <button
                   type="button"
                   role="menuitem"
                   id="toolItemCalculator"
-                  className={calculatorOpen ? 'on' : ''}
+                  className={`max-md:py-2 max-md:px-2.5 ${calculatorOpen ? 'on' : ''}`}
                   onClick={() => {
                     setToolsMenuOpen(false);
                     onOpenCalculator?.();
@@ -925,17 +1533,27 @@ export const Stage: React.FC<StageProps> = ({
                     <Icon name="calculator" />
                   </span>
                   <span className="tools-copy">
-                    <span className="tools-title">{t('calculator', lang)}</span>
-                    <span className="tools-sub">{t('calculatorDesc', lang)}</span>
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('calculator', lang)}</span>
+                      {desktopWindows?.windows.calculator.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.calculator.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.calculator.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('calculatorDesc', lang)}</span>
                   </span>
-                  <kbd className="tools-kbd">C</kbd>
+                  <kbd className="tools-kbd hidden md:inline-flex">C</kbd>
                 </button>
 
                 <button
                   type="button"
                   role="menuitem"
                   id="toolItemTodo"
-                  className={todoOpen ? 'on' : ''}
+                  className={`max-md:py-2 max-md:px-2.5 ${todoOpen ? 'on' : ''}`}
                   onClick={() => {
                     setToolsMenuOpen(false);
                     onOpenTodo?.();
@@ -946,19 +1564,122 @@ export const Stage: React.FC<StageProps> = ({
                   </span>
                   <span className="tools-copy">
                     <span className="tools-title-row">
-                      <span className="tools-title">{t('todoList', lang)}</span>
+                      <span className="tools-title max-md:text-sm">{t('todoList', lang)}</span>
                       <span className="tools-beta-badge">{t('betaLabel', lang)}</span>
+                      {desktopWindows?.windows.todo.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.todo.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.todo.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
                     </span>
-                    <span className="tools-sub">{t('todoListDesc', lang)}</span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('todoListDesc', lang)}</span>
                   </span>
-                  <kbd className="tools-kbd">L</kbd>
+                  <kbd className="tools-kbd hidden md:inline-flex">L</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  id="toolItemWeather"
+                  className={`max-md:py-2 max-md:px-2.5 ${weatherOpen ? 'on' : ''}`}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    onOpenWeather?.();
+                  }}
+                >
+                  <span className="tools-ic">
+                    <Icon name="sunCloud" />
+                  </span>
+                  <span className="tools-copy">
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('weather', lang)}</span>
+                      {desktopWindows?.windows.weather.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.weather.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.weather.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('weatherDesc', lang)}</span>
+                  </span>
+                  <kbd className="tools-kbd hidden md:inline-flex">W</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  id="toolItemStudyTube"
+                  className={`max-md:py-2 max-md:px-2.5 ${
+                    desktopWindows?.windows.studyTube?.isOpen && !desktopWindows.windows.studyTube?.isMinimized ? 'on' : ''
+                  }`}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    onOpenStudyTube?.();
+                  }}
+                >
+                  <span className="tools-ic">
+                    <Icon name="youtube" />
+                  </span>
+                  <span className="tools-copy">
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('studyTube', lang)}</span>
+                      {desktopWindows?.windows.studyTube?.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.studyTube?.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.studyTube?.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('studyTubeDesc', lang)}</span>
+                  </span>
+                  <kbd className="tools-kbd hidden md:inline-flex">Y</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  id="toolItemPdfStudio"
+                  data-testid="toolItemPdfStudio"
+                  className={`max-md:py-2 max-md:px-2.5 ${
+                    desktopWindows?.windows.pdfStudio?.isOpen && !desktopWindows.windows.pdfStudio?.isMinimized ? 'on' : ''
+                  }`}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    onOpenPdfStudio?.();
+                  }}
+                >
+                  <span className="tools-ic">
+                    <Icon name="fileText" />
+                  </span>
+                  <span className="tools-copy">
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('pdfStudio', lang)}</span>
+                      {desktopWindows?.windows.pdfStudio?.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.pdfStudio?.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.pdfStudio?.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('pdfStudioDesc', lang)}</span>
+                  </span>
+                  <kbd className="tools-kbd hidden md:inline-flex">P</kbd>
                 </button>
 
                 <button
                   type="button"
                   role="menuitem"
                   id="toolItemZen"
-                  className={zenMode ? 'on' : ''}
+                  className={`max-md:py-2 max-md:px-2.5 ${zenMode ? 'on' : ''}`}
                   onClick={() => {
                     setToolsMenuOpen(false);
                     onToggleZen();
@@ -968,17 +1689,98 @@ export const Stage: React.FC<StageProps> = ({
                     <Icon name="zen" />
                   </span>
                   <span className="tools-copy">
-                    <span className="tools-title">{t('zenMode', lang)}</span>
-                    <span className="tools-sub">{t('zenModeDesc', lang)}</span>
+                    <span className="tools-title max-md:text-sm">{t('zenMode', lang)}</span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('zenModeDesc', lang)}</span>
                   </span>
-                  <kbd className="tools-kbd">Z</kbd>
+                  <kbd className="tools-kbd hidden md:inline-flex">Z</kbd>
                 </button>
               </div>
             )}
           </div>
+                </motion.div>
+
+                <motion.div variants={leftDockItemVariants} className="left-dock-slot desktop-tool">
+          {/* Toggleable Sound FX & Juice Button (moved into ... overflow menu on < 768px) */}
+          <DockMagItem mouseX={leftDockMouseX} disabled={animDisabled} className="desktop-tool">
+            <button
+              type="button"
+              className={`ib has-tip btn-dopamine-toggle ${soundJuiceEnabled ? 'active is-on' : 'is-off'}`}
+              id="btnSoundJuice"
+              data-testid="btnDopamineToggle"
+              aria-label="Sound FX & Juice"
+              aria-pressed={soundJuiceEnabled}
+              onClick={e => {
+                if (e.shiftKey) {
+                  toggleKeystrokes();
+                } else {
+                  toggleSoundJuice();
+                }
+              }}
+            >
+              <Icon name="sparkles" />
+              <span
+                className={`juice-status-dot ${soundJuiceEnabled ? 'on' : 'off'}`}
+                aria-hidden="true"
+              />
+              <span className="tip">
+                Sound FX &amp; Juice: {soundJuiceEnabled ? 'ON' : 'OFF'} · Shift+Click Keystrokes ({keystrokesEnabled ? 'ON' : 'OFF'})
+              </span>
+            </button>
+          </DockMagItem>
+                </motion.div>
+
+          {/* Active & Minimized Window Dock Strip (with indicator dots & magnification) */}
+          {desktopWindows &&
+            ALL_TOOL_WINDOW_IDS.some(
+              id =>
+                desktopWindows.windows[id]?.isOpen &&
+                (id !== 'roomChat' || !!currentRoomCode)
+            ) && (
+              <motion.div variants={leftDockItemVariants} className="window-dock-strip desktop-tool" role="group" aria-label="Open tool windows">
+                {ALL_TOOL_WINDOW_IDS.map(id => {
+                  if (id === 'roomChat' && !currentRoomCode) return null;
+                  const win = desktopWindows.windows[id];
+                  if (!win?.isOpen) return null;
+                  const meta = TOOL_WINDOW_META[id];
+                  const label = t(meta.titleKey, lang) || meta.fallbackTitle;
+                  const isFocused = focusedToolWindow === id && !win.isMinimized;
+                  return (
+                    <DockMagItem key={id} mouseX={leftDockMouseX} disabled={animDisabled} maxScale={1.24}>
+                      <motion.button
+                        type="button"
+                        whileTap={animDisabled ? undefined : { scale: 0.9 }}
+                        className={`ib has-tip dock-app-btn ${isFocused ? 'active is-focused' : ''} ${
+                          win.isMinimized ? 'is-minimized' : 'is-open'
+                        }`}
+                        data-testid={`dockWindow-${id}`}
+                        aria-label={`${label}${win.isMinimized ? ' (Minimized)' : ''}`}
+                        onClick={() => {
+                          setToolsMenuOpen(false);
+                          setMobileMoreOpen(false);
+                          onDockWindowClick?.(id);
+                        }}
+                      >
+                        <Icon name={meta.iconName} />
+                        <span
+                          className={`dock-indicator-dot ${
+                            win.isMinimized ? 'is-minimized' : 'is-active'
+                          } ${isFocused ? 'is-focused' : ''}`}
+                          data-testid={`dockDot-${id}`}
+                          aria-hidden="true"
+                        />
+                        <span className="tip">
+                          {label}
+                          {win.isMinimized ? ' (Minimized)' : ''}
+                        </span>
+                      </motion.button>
+                    </DockMagItem>
+                  );
+                })}
+              </motion.div>
+            )}
 
           {/* Compact More menu on narrow portrait mobile */}
-          <div className="mobile-more-wrap" ref={moreRef}>
+          <motion.div variants={leftDockItemVariants} className="mobile-more-wrap" ref={moreRef}>
             <button
               type="button"
               className={`ib ${mobileMoreOpen ? 'active' : ''}`}
@@ -1009,6 +1811,17 @@ export const Stage: React.FC<StageProps> = ({
                   role="menuitem"
                   onClick={() => {
                     setMobileMoreOpen(false);
+                    (onOpenThemes || onOpenSettings)();
+                  }}
+                >
+                  <Icon name="palette" />
+                  <span>{t('tabThemes', lang)}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
                     onOpenRooms?.();
                   }}
                 >
@@ -1028,6 +1841,29 @@ export const Stage: React.FC<StageProps> = ({
                 >
                   <Icon name="headphones" />
                   <span>{t('music', lang)}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  id="mobileToolWeather"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    onOpenWeather?.();
+                  }}
+                >
+                  <Icon name="sunCloud" />
+                  <span>{t('weather', lang)}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setMobileMoreOpen(false);
+                    toggleSoundJuice();
+                  }}
+                >
+                  <Icon name="sparkles" />
+                  <span>Sound FX &amp; Juice ({soundJuiceEnabled ? 'ON' : 'OFF'})</span>
                 </button>
                 <button
                   type="button"
@@ -1053,34 +1889,111 @@ export const Stage: React.FC<StageProps> = ({
                 </button>
               </div>
             )}
-          </div>
+          </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </nav>
       )}
 
       {/* Corner Right Navigation */}
-      {!zenMode && (
+      {!zenMode && mode !== 'spaces' && (
         <nav className="corner right fadeable" aria-label="Modes and settings">
-          {settings.timer.showStreak && (
-            <button
-              type="button"
-              className={`streak has-tip ${streakGoalMet ? 'goal-met' : ''} ${animDisabled ? 'no-anim' : ''}`}
-              id="streak"
-              onClick={onOpenStats || onOpenSettings}
-              aria-label={`${t('streak', lang)}: ${streakCount}`}
-            >
-              <span id="streakIc">
-                <FlameIcon />
-              </span>
-              <span id="streakN">{streakCount}</span>
-              <span className="tip">
-                {t('streak', lang)}: {streakCount}{' '}
-                {streakCount === 1 ? t('streakDaySingle', lang) : t('streakDays', lang)}
-                {streakGoalMet ? ` · ${todayMins}m / ${goalMins}m ✓` : ''}
-              </span>
-            </button>
-          )}
+          {settings.timer.showStreak && (() => {
+            const curSeasonLv = seasonLevel?.level ?? 1;
+            const curRatio = seasonLevel ? seasonLevel.progressRatio : levelInfo.progressRatio;
+            const ignited =
+              curSeasonLv > 1 ||
+              dopamineStats.xp > 0 ||
+              streakCount > 0 ||
+              streakGoalMet ||
+              liveCombo >= 2;
+            const ringR = 11.5;
+            const ringC = 2 * Math.PI * ringR;
+            const ringOffset = ringC * (1 - curRatio);
+            const auraIntensity = Math.min(
+              1,
+              0.25 + curSeasonLv / 190 + (streakGoalMet ? 0.35 : 0) + (liveCombo >= 2 ? 0.25 : 0)
+            );
+            return (
+              <button
+                type="button"
+                className={`streak dopamine-streak has-tip ${streakGoalMet ? 'goal-met' : ''} ${
+                  ignited ? 'is-ignited' : ''
+                } ${liveCombo >= 2 ? 'is-combo-hot' : ''} ${animDisabled ? 'no-anim' : ''}`}
+                id="streak"
+                data-testid="streakFlamePill"
+                data-xp={dopamineStats.xp}
+                data-season-level={curSeasonLv}
+                style={{ '--aura-intensity': auraIntensity } as React.CSSProperties}
+                onClick={onOpenStats || onOpenSettings}
+                aria-label={`${t('streak', lang)}: ${streakCount} · Season 1 Lv.${curSeasonLv}`}
+              >
+                <span className="streak-flame-ring-wrap" id="streakIc">
+                  {ignited && <span className="streak-flame-aura" aria-hidden="true" />}
+                  <svg className="streak-xp-ring" width="28" height="28" viewBox="0 0 28 28" aria-hidden="true">
+                    <circle
+                      className="streak-ring-track"
+                      cx="14"
+                      cy="14"
+                      r={ringR}
+                      fill="none"
+                      strokeWidth="2.4"
+                    />
+                    <circle
+                      className="streak-ring-fill"
+                      cx="14"
+                      cy="14"
+                      r={ringR}
+                      fill="none"
+                      strokeWidth="2.4"
+                      strokeLinecap="round"
+                      strokeDasharray={ringC}
+                      strokeDashoffset={ringOffset}
+                      transform="rotate(-90 14 14)"
+                    />
+                  </svg>
+                  <span className="streak-flame-glyph">
+                    <FlameIcon />
+                  </span>
+                </span>
+                <span className="streak-text-col">
+                  <span className="streak-top-row">
+                    <span id="streakN">{streakCount}</span>
+                    {liveCombo >= 2 && (
+                      <span className="streak-combo-mini" data-testid="streakComboMini">
+                        {liveCombo}x
+                      </span>
+                    )}
+                  </span>
+                  <span className="streak-xp-bar" aria-hidden="true">
+                    <span
+                      className="streak-xp-fill"
+                      style={{ width: `${Math.round(curRatio * 100)}%` }}
+                    />
+                  </span>
+                </span>
+                <span className="tip">
+                  Lv.{curSeasonLv}/190 ({seasonLevel?.tier.name || 'Spark'}) · {t('streak', lang)}: {streakCount}{' '}
+                  {streakCount === 1 ? t('streakDaySingle', lang) : t('streakDays', lang)}
+                  {streakGoalMet ? ` · ${todayMins}m / ${goalMins}m ✓` : ''}
+                  {seasonLevel && seasonLevel.streakPenaltyLevels > 0
+                    ? ` · -${seasonLevel.streakPenaltyLevels} Lv penalty`
+                    : ''}
+                </span>
+              </button>
+            );
+          })()}
 
-          <div className="right-controls-row">
+          <div
+            className="right-controls-row"
+            onPointerMove={e => {
+              if (e.pointerType === 'mouse' && !animDisabled) {
+                rightDockMouseX.set(e.clientX);
+              }
+            }}
+            onPointerLeave={() => rightDockMouseX.set(Number.POSITIVE_INFINITY)}
+          >
             <div className="modes" role="group" aria-label="Mode">
               <button
                 type="button"
@@ -1117,86 +2030,153 @@ export const Stage: React.FC<StageProps> = ({
                 <Icon name="cloud" />
                 <span className="tip">{t('modeAmbient', lang)} (3)</span>
               </button>
+
+              <button
+                type="button"
+                className="has-tip"
+                data-mode="spaces"
+                aria-label={t('modeSpaces', lang)}
+                aria-pressed={(mode as string) === 'spaces'}
+                onClick={() => onUpdateSettings({ ...settings, mode: 'spaces' as ModeKey }, 'mode')}
+              >
+                <Icon name="compass" />
+                <span className="tip">{t('modeSpaces', lang)} (4)</span>
+              </button>
             </div>
 
-            <button
-              type="button"
-              className="ib has-tip"
-              id="btnThemes"
-              aria-label={t('tabThemes', lang)}
-              onClick={onOpenThemes || onOpenSettings}
-            >
-              <Icon name="palette" />
-              <span className="tip">{t('tabThemes', lang)}</span>
-            </button>
+            <DockMagItem mouseX={rightDockMouseX} disabled={animDisabled} className="desktop-tool">
+              <button
+                type="button"
+                className="ib has-tip"
+                id="btnThemes"
+                aria-label={t('tabThemes', lang)}
+                onClick={onOpenThemes || onOpenSettings}
+              >
+                <Icon name="palette" />
+                <span className="tip">{t('tabThemes', lang)}</span>
+              </button>
+            </DockMagItem>
 
-            <button
-              type="button"
-              className={`ib has-tip desktop-tool ${roomsOpen ? 'active' : ''}`}
-              id="btnRooms"
-              aria-label={t('rooms', lang)}
-              aria-expanded={roomsOpen}
-              onClick={() => {
-                setMobileMoreOpen(false);
-                setToolsMenuOpen(false);
-                onOpenRooms?.();
-              }}
-            >
-              <Icon name="users" />
-              {currentRoomCode && (
-                <span className="rooms-live-dot" aria-hidden="true" />
-              )}
-              {roomUnreadCount > 0 && (
-                <span id="roomsUnreadBadge" className="rooms-unread-badge">
-                  {roomUnreadCount > 99 ? '99+' : roomUnreadCount}
+            <DockMagItem mouseX={rightDockMouseX} disabled={animDisabled} className="desktop-tool">
+              <button
+                type="button"
+                className={`ib has-tip ${roomsOpen ? 'active' : ''}`}
+                id="btnRooms"
+                aria-label={t('rooms', lang)}
+                aria-expanded={roomsOpen}
+                onClick={() => {
+                  setMobileMoreOpen(false);
+                  setToolsMenuOpen(false);
+                  onOpenRooms?.();
+                }}
+              >
+                <Icon name="users" />
+                {currentRoomCode && (
+                  <span className="rooms-live-dot" aria-hidden="true" />
+                )}
+                {roomUnreadCount > 0 && (
+                  <span id="roomsUnreadBadge" className="rooms-unread-badge">
+                    {roomUnreadCount > 99 ? '99+' : roomUnreadCount}
+                  </span>
+                )}
+                <span className="tip">
+                  {t('rooms', lang)} (G)
+                  {roomUnreadCount > 0 ? ` · ${roomUnreadCount} unread` : ''}
                 </span>
-              )}
-              <span className="tip">
-                {t('rooms', lang)} (G)
-                {roomUnreadCount > 0 ? ` · ${roomUnreadCount} unread` : ''}
-              </span>
-            </button>
+              </button>
+            </DockMagItem>
 
-            <button
-              type="button"
-              className={`ib has-tip ${settingsOpen ? 'active' : ''}`}
-              id="btnSettings"
-              aria-label={t('settings', lang)}
-              aria-expanded={settingsOpen}
-              onClick={onOpenSettings}
-            >
-              <Icon name="gear" />
-              <span className="tip">{t('settings', lang)} (,)</span>
-            </button>
+            <DockMagItem mouseX={rightDockMouseX} disabled={animDisabled}>
+              <button
+                type="button"
+                className={`ib has-tip ${settingsOpen ? 'active' : ''}`}
+                id="btnSettings"
+                aria-label={t('settings', lang)}
+                aria-expanded={settingsOpen}
+                onClick={onOpenSettings}
+              >
+                <Icon name="gear" />
+                <span className="tip">{t('settings', lang)} (,)</span>
+              </button>
+            </DockMagItem>
 
-            <button
-              type="button"
-              className="ib has-tip desktop-tool"
-              id="btnFs"
-              aria-label={isFs ? t('exitFullscreen', lang) : t('fullscreen', lang)}
-              onClick={toggleFullscreen}
-            >
-              <Icon name={isFs ? 'compress' : 'expand'} />
-              <span className="tip">
-                {isFs ? t('exitFullscreen', lang) : t('fullscreen', lang)} (F)
-              </span>
-            </button>
+            <DockMagItem mouseX={rightDockMouseX} disabled={animDisabled} className="desktop-tool">
+              <button
+                type="button"
+                className="ib has-tip"
+                id="btnFs"
+                aria-label={isFs ? t('exitFullscreen', lang) : t('fullscreen', lang)}
+                onClick={toggleFullscreen}
+              >
+                <Icon name={isFs ? 'compress' : 'expand'} />
+                <span className="tip">
+                  {isFs ? t('exitFullscreen', lang) : t('fullscreen', lang)} (F)
+                </span>
+              </button>
+            </DockMagItem>
           </div>
         </nav>
       )}
 
-      {/* Floating Zen Mode Exit Pill */}
+      {/* Floating Zen Mode Exit Pill + Bottom Hover/Touch Reveal Zone */}
       {zenMode && (
-        <button
-          type="button"
-          className="zen-exit-pill"
-          aria-label={t('exitZen', lang)}
-          title={`${t('exitZen', lang)} (Z / Esc)`}
-          onClick={onToggleZen}
-        >
-          <Icon name="zen" />
-          <span>{t('exitZen', lang)}</span>
-        </button>
+        <>
+          <div
+            className="zen-exit-hotzone"
+            data-testid="zenExitHotzone"
+            onMouseEnter={() => {
+              setZenPillVisible(true);
+            }}
+            onTouchStart={() => {
+              setZenPillVisible(true);
+            }}
+            onClick={() => {
+              setZenPillVisible(true);
+            }}
+          />
+          <button
+            type="button"
+            className={`zen-exit-pill ${zenPillVisible ? '' : 'is-hidden'}`}
+            data-testid="zenExitPill"
+            data-zen-visible={zenPillVisible ? 'true' : 'false'}
+            aria-label={t('exitZen', lang)}
+            title={`${t('exitZen', lang)} (Z / Esc)`}
+            onMouseEnter={() => {
+              zenPillPinnedRef.current = true;
+              if (zenHideTimerRef.current !== null) {
+                window.clearTimeout(zenHideTimerRef.current);
+                zenHideTimerRef.current = null;
+              }
+              setZenPillVisible(true);
+            }}
+            onMouseLeave={() => {
+              zenPillPinnedRef.current = false;
+              if (zenHideTimerRef.current !== null) {
+                window.clearTimeout(zenHideTimerRef.current);
+              }
+              zenHideTimerRef.current = window.setTimeout(() => {
+                if (!zenPillPinnedRef.current) setZenPillVisible(false);
+              }, ZEN_PILL_AUTO_HIDE_MS);
+            }}
+            onFocus={() => {
+              zenPillPinnedRef.current = true;
+              setZenPillVisible(true);
+            }}
+            onBlur={() => {
+              zenPillPinnedRef.current = false;
+              if (zenHideTimerRef.current !== null) {
+                window.clearTimeout(zenHideTimerRef.current);
+              }
+              zenHideTimerRef.current = window.setTimeout(() => {
+                if (!zenPillPinnedRef.current) setZenPillVisible(false);
+              }, ZEN_PILL_AUTO_HIDE_MS);
+            }}
+            onClick={onToggleZen}
+          >
+            <Icon name="zen" />
+            <span>{t('exitZen', lang)}</span>
+          </button>
+        </>
       )}
     </main>
   );

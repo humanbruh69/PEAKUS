@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { motion } from 'framer-motion';
 import type { TimerState, Settings } from '../types';
 import { fmtClock } from '../lib/utils';
 import { t } from '../lib/i18n';
@@ -124,10 +125,16 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
   const hardcoreMode = !!settings.timer.hardcoreMode;
   const pauseLocked = hardcoreMode && isRunning;
 
+  const animDisabled = settings.appearance.animation === 'off';
+
   return (
-    <div
+    <motion.div
       ref={elementRef}
       className="gui-scaled"
+      initial={animDisabled ? false : { opacity: 0, scale: 0.9, y: -12 }}
+      animate={{ opacity: 1, scale: 1, y: 0 }}
+      exit={animDisabled ? undefined : { opacity: 0, scale: 0.92, y: -10 }}
+      transition={{ type: 'spring', stiffness: 420, damping: 28 }}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
@@ -367,6 +374,6 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
           <Icon name="skip" style={{ width: '13px', height: '13px' }} />
         </button>
       </div>
-    </div>
+    </motion.div>
   );
 };

@@ -18,6 +18,8 @@ export interface TranslationDictionary {
   modeHome: string;
   modeFocus: string;
   modeAmbient: string;
+  modeSpaces: string;
+  spacesDesc: string;
   
   // Timer Phases
   phaseFocus: string;
@@ -89,6 +91,10 @@ export interface TranslationDictionary {
   pinkNoiseDesc: string;
   whiteNoise: string;
   whiteNoiseDesc: string;
+  soundsMixerTab: string;
+  soundsPortalsTab: string;
+  opensNewTab: string;
+  creditProvidedBy: string;
   
   // Notes popover
   notesTitle: string;
@@ -305,10 +311,7 @@ export interface TranslationDictionary {
   continueFlowNo: string;
   flowAddedToast: string;
 
-  // Study Bot & Tools
-  studyBot: string;
-  studyBotDesc: string;
-  studyBotTitle: string;
+  // Tools
   tools: string;
   calculator: string;
   calculatorDesc: string;
@@ -321,6 +324,13 @@ export interface TranslationDictionary {
   todoList: string;
   todoListDesc: string;
   betaLabel: string;
+  weather: string;
+  weatherDesc: string;
+  roomChat: string;
+  studyTube: string;
+  studyTubeDesc: string;
+  pdfStudio: string;
+  pdfStudioDesc: string;
 
   // Hardcore Mode & Skip Warnings
   hardcoreMode: string;
@@ -349,6 +359,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     modeHome: 'Home',
     modeFocus: 'Focus',
     modeAmbient: 'Ambient',
+    modeSpaces: 'Spaces',
+    spacesDesc: 'Distraction-free group study spaces',
     
     // Timer Phases
     phaseFocus: 'Focus',
@@ -420,6 +432,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     pinkNoiseDesc: 'Balanced natural spectrum',
     whiteNoise: 'White Noise',
     whiteNoiseDesc: 'Even crisp hiss',
+    soundsMixerTab: 'Built-in Mixer',
+    soundsPortalsTab: 'myNoise Portals',
+    opensNewTab: 'Opens in new tab',
+    creditProvidedBy: 'Sound generators powered & credited to',
     
     // Notes popover
     notesTitle: 'Quick Notes',
@@ -635,9 +651,6 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     continueFlowYes: 'Continue Flow (+10 min)',
     continueFlowNo: 'Start Break',
     flowAddedToast: 'Added 10 minutes to your flow state 🌊',
-    studyBot: 'Study Bot',
-    studyBotDesc: 'Instant answers without juggling tabs',
-    studyBotTitle: 'Peakus Study Bot',
     tools: 'Tools',
     calculator: 'Calculator',
     calculatorDesc: 'Quick standard & scientific math',
@@ -650,6 +663,13 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     todoList: 'Todo List',
     todoListDesc: 'Timed alerts with custom, default & toxic quotes',
     betaLabel: 'BETA',
+    weather: 'Weather',
+    weatherDesc: 'Live climate, temperature, and hourly forecast',
+    roomChat: 'Room Chat',
+    studyTube: 'StudyTube',
+    studyTubeDesc: 'Distraction-free YouTube lectures & lo-fi focus player',
+    pdfStudio: 'PDF Studio',
+    pdfStudioDesc: 'Read, annotate, highlight & ask AI study bot on PDF documents',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'Hardcore Mode',
@@ -677,6 +697,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     modeHome: 'முகப்பு',
     modeFocus: 'கவனம்',
     modeAmbient: 'சூழல்',
+    modeSpaces: 'இடங்கள்',
+    spacesDesc: 'கவனச் சிதறலற்ற குழு படிப்பு சூழல்',
     
     // Timer Phases
     phaseFocus: 'கவனம்',
@@ -748,6 +770,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     pinkNoiseDesc: 'இயற்கையான சமச்சீர் அதிர்வு',
     whiteNoise: 'வெள்ளை இரைச்சல் (White Noise)',
     whiteNoiseDesc: 'வெளிப்புற சத்தங்களை மறைக்கும் ஒலி',
+    soundsMixerTab: 'உள்ளமைந்த ஒலிகள்',
+    soundsPortalsTab: 'myNoise ஒலிக்களங்கள்',
+    opensNewTab: 'புதிய தாவலில் திறக்கும்',
+    creditProvidedBy: 'ஒலி உருவாக்கிகள் நன்றி:',
     
     // Notes popover
     notesTitle: 'விரைவுக் குறிப்புகள்',
@@ -963,9 +989,6 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     continueFlowYes: 'ஓட்டத்தைத் தொடர் (+10 நிமிடம்)',
     continueFlowNo: 'இடைவேளை தொடங்கு',
     flowAddedToast: 'உங்கள் கவன ஓட்டத்தில் 10 நிமிடங்கள் சேர்க்கப்பட்டது 🌊',
-    studyBot: 'படிப்பு போட்',
-    studyBotDesc: 'தாவல்களை மாற்றாமல் உடனடி பதில்கள்',
-    studyBotTitle: 'பீக்கஸ் படிப்பு போட்',
     tools: 'கருவிகள்',
     calculator: 'கணிப்பான்',
     calculatorDesc: 'சாதாரண & அறிவியல் கணக்கீடுகள்',
@@ -978,6 +1001,13 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     todoList: 'செய்ய வேண்டியவை',
     todoListDesc: 'பொன்மொழி நினைவூட்டல்களுடன் கூடிய பட்டியல்',
     betaLabel: 'BETA',
+    weather: 'வானிலை',
+    weatherDesc: 'நேரடி வெப்பநிலை, மழை மற்றும் 24 மணிநேர வானிலை',
+    roomChat: 'அறை அரட்டை',
+    studyTube: 'ஸ்டடிடியூப் (StudyTube)',
+    studyTubeDesc: 'கவனச்சிதறல் இல்லாத யூடியூப் படிப்பு வீடியோக்கள் & லோஃபி இசை',
+    pdfStudio: 'பிடிஎஃப் ஸ்டுடியோ (PDF Studio)',
+    pdfStudioDesc: 'பிடிஎஃப் வாசிப்பு, குறிப்புகள், சிறப்பம்சங்கள் மற்றும் AI படிப்பு உதவியாளர்',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'ஹார்ட்கோர் முறை (Hardcore Mode)',
@@ -1005,6 +1035,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     modeHome: 'Home',
     modeFocus: 'Focus',
     modeAmbient: 'Ambient',
+    modeSpaces: 'Espacios',
+    spacesDesc: 'Espacios de estudio grupal sin distracciones',
     
     // Timer Phases
     phaseFocus: 'Foco',
@@ -1076,6 +1108,10 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     pinkNoiseDesc: 'Equilibrado y natural',
     whiteNoise: 'Ruido blanco',
     whiteNoiseDesc: 'Parejo y brillante',
+    soundsMixerTab: 'Mezclador local',
+    soundsPortalsTab: 'Portales myNoise',
+    opensNewTab: 'Abre en pestaña nueva',
+    creditProvidedBy: 'Generadores de audio con crédito a',
     
     // Notes popover
     notesTitle: 'Notas rápidas',
@@ -1291,9 +1327,6 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     continueFlowYes: 'Continuar Flujo (+10 min)',
     continueFlowNo: 'Iniciar Descanso',
     flowAddedToast: 'Sumamos 10 minutos a tu estado de flujo 🌊',
-    studyBot: 'Bot de Estudio',
-    studyBotDesc: 'Respuestas instantáneas sin cambiar de pestañas',
-    studyBotTitle: 'Bot de Estudio Peakus',
     tools: 'Herramientas',
     calculator: 'Calculadora',
     calculatorDesc: 'Cálculos estándar y científicos',
@@ -1306,6 +1339,13 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     todoList: 'Lista Todo',
     todoListDesc: 'Recordatorios con frases personalizadas o tóxicas',
     betaLabel: 'BETA',
+    weather: 'Clima',
+    weatherDesc: 'Pronóstico en tiempo real y temperatura',
+    roomChat: 'Chat de Sala',
+    studyTube: 'StudyTube',
+    studyTubeDesc: 'Clases de YouTube sin distracciones y reproductor lo-fi',
+    pdfStudio: 'PDF Studio',
+    pdfStudioDesc: 'Lee, anota, resalta y consulta al bot de estudio sobre tus PDFs',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'Modo Hardcore',

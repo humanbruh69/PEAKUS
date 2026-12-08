@@ -53,6 +53,7 @@ import { ConfirmModal, type ConfirmState } from './components/ConfirmModal';
 import { ToastList, type ToastItem } from './components/ToastList';
 import { ProPrankModal, PRO_PRANK_KEY } from './components/ProPrankModal';
 import { FlowPromptModal } from './components/FlowPromptModal';
+import { PdfStudioPopover } from './components/PdfStudioPopover';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth, testConnection } from './lib/firebase';
 import {
@@ -77,22 +78,26 @@ import {
   subscribeToRoomMessages,
   sendRoomMessage,
   joinStudyRoom,
-  updateRoomSettings,
+  updateRoomSpace,
+  syncRoomSpacePosition,
   getCurrentUserName,
   type StudyRoom,
   type RoomMember,
+  type RoomMemberProfileSnapshot,
   type RoomMessage,
+  type RoomSpace,
 } from './lib/studyRooms';
+import { getSpaceAudioBlockMessage, type SpaceAudioBlocker } from './lib/spacesExperience';
 import {
   extractInviteRoomCode,
   computeSyncedTimerDisplay,
-  formatSprintCountdown,
   computeUnreadMessagesCount,
 } from './lib/roomEngine';
 import { StudyRoomModal } from './components/StudyRoomModal';
+import { RoomChatPopover } from './components/RoomChatPopover';
 import { getSavedLinks, setAllSavedLinks, SavedLinkItem } from './lib/savedLinks';
 import { computeStats } from './lib/statsEngine';
-import { StudyBotPopover } from './components/StudyBotPopover';
+import { StudyTubePopover } from './components/StudyTubePopover';
 import {
   YouTubeMusicPlayer,
   type YouTubeMusicPlayerHandle,
@@ -100,12 +105,25 @@ import {
 } from './components/YouTubeMusicPlayer';
 import { CalculatorPopover } from './components/CalculatorPopover';
 import { TodoPopover } from './components/TodoPopover';
+import { WeatherWidget } from './components/WeatherWidget';
+import {
+  getStoredWeatherSummary,
+  fetchWeatherSummary,
+  type WeatherSummary,
+} from './lib/weatherEngine';
 import {
   DEFAULT_TODO_PREFS,
   findDueTodoReminders,
   formatReminderPayload,
 } from './lib/todoEngine';
 import { clampVolume } from './lib/ytMusicMath';
+import { buildYouTubeWatchUrl } from './lib/youtube';
+import {
+  loadMusicQueueState,
+  saveMusicQueueState,
+  resolveNextQueuedTrack,
+  type MusicQueueState,
+} from './lib/musicQueueEngine';
 import {
   toLocalDateKey,
   recordPartialFocusStat,
@@ -119,6 +137,52 @@ import {
 } from './lib/humiliation';
 import { HardcoreHumiliationModal } from './components/HardcoreHumiliationModal';
 import type { SettingsSectionKey } from './components/SettingsModal';
+import { AnimatePresence } from 'framer-motion';
+import {
+  DopamineProvider,
+  type DopamineControllerHandle,
+} from './components/DopamineProvider';
+import {
+  DEFAULT_DOPAMINE_STATS,
+  sanitizeDopamineStats,
+  type DopamineProfileStats,
+} from './lib/dopamineEngine';
+import { computeSeasonLevel } from './lib/levelEngine';
+import {
+  computeProfileStats,
+  loadLocalProfileMeta,
+  saveLocalProfileMeta,
+} from './lib/profileEngine';
+import { syncMyPublicProfile } from './lib/userProfileSync';
+import { dopamineAudio } from './lib/dopamineAudio';
+import { WindowFrame } from './components/WindowFrame';
+import { Icon } from './components/Icons';
+import {
+  ALL_TOOL_WINDOW_IDS,
+  MOBILE_BREAKPOINT_PX,
+  TOOL_WINDOW_META,
+  WINDOW_Z_BASE,
+  applyWindowDragStop,
+  applyWindowResizeStop,
+  bringWindowToFront,
+  closeWindow,
+  computeSnapRect,
+  createInitialDesktopWindowsState,
+  getOpenWindows,
+  getTopFocusedWindowId,
+  loadDesktopWindowsState,
+  minimizeWindow,
+  openOrRestoreWindow,
+  sanitizeDesktopWindowsState,
+  saveDesktopWindowsState,
+  toggleMaximizeWindow,
+  toggleToolFromDock,
+  toggleToolFromShortcutOrMenu,
+  type DesktopWindowsState,
+  type SnapZone,
+  type ToolWindowId,
+  type WindowBounds,
+} from './lib/windowManager';
 
 export const App: React.FC = () => {
   const [settings, setSettings] = useState<Settings>(() => Store.loadSettings());
@@ -131,6 +195,12 @@ export const App: React.FC = () => {
   const [todoPrefs, setTodoPrefs] = useState<TodoNotificationPrefs>(() => Store.loadTodoPrefs());
   const todoPrefsRef = useRef(todoPrefs);
   todoPrefsRef.current = todoPrefs;
+  const [dopamineStats, setDopamineStats] = useState<DopamineProfileStats>(() =>
+    Store.loadDopamineStats()
+  );
+  const dopamineStatsRef = useRef(dopamineStats);
+  dopamineStatsRef.current = dopamineStats;
+  const dopamineControllerRef = useRef<DopamineControllerHandle | null>(null);
   const [activeReminderAlert, setActiveReminderAlert] = useState<{
     todoId: string | null;
     title: string;
@@ -211,15 +281,159 @@ export const App: React.FC = () => {
   // Popovers & Modal State
   const [tasksOpen, setTasksOpen] = useState(false);
   const [soundsOpen, setSoundsOpen] = useState(false);
-  const [notesOpen, setNotesOpen] = useState(false);
   const [musicOpen, setMusicOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const settingsOpenRef = useRef(settingsOpen);
   settingsOpenRef.current = settingsOpen;
   const [requestedSettingsSection, setRequestedSettingsSection] = useState<SettingsSectionKey | null>(null);
-  const [studyBotOpen, setStudyBotOpen] = useState(false);
-  const [calculatorOpen, setCalculatorOpen] = useState(false);
-  const [todoOpen, setTodoOpen] = useState(false);
+
+  // Multi-Window Desktop Manager State (Notes, Study Bot, Calculator, Todo, Weather)
+  const [viewport, setViewport] = useState<{ width: number; height: number; isMobile: boolean }>(() => {
+    const w = typeof window !== 'undefined' ? window.innerWidth : 1440;
+    const h = typeof window !== 'undefined' ? window.innerHeight : 900;
+    return { width: w, height: h, isMobile: w < MOBILE_BREAKPOINT_PX };
+  });
+  const viewportRef = useRef(viewport);
+  viewportRef.current = viewport;
+
+  const [desktopWindows, setDesktopWindows] = useState<DesktopWindowsState>(() =>
+    loadDesktopWindowsState(
+      typeof window !== 'undefined' ? window.innerWidth : 1440,
+      typeof window !== 'undefined' ? window.innerHeight : 900
+    )
+  );
+  const desktopWindowsRef = useRef(desktopWindows);
+  desktopWindowsRef.current = desktopWindows;
+  const [snapPreviewZone, setSnapPreviewZone] = useState<SnapZone>(null);
+
+  const focusedToolWindow = getTopFocusedWindowId(desktopWindows);
+  const notesOpen = desktopWindows.windows.notes.isOpen && !desktopWindows.windows.notes.isMinimized;
+  const calculatorOpen = desktopWindows.windows.calculator.isOpen && !desktopWindows.windows.calculator.isMinimized;
+  const todoOpen = desktopWindows.windows.todo.isOpen && !desktopWindows.windows.todo.isMinimized;
+  const weatherOpen = desktopWindows.windows.weather.isOpen && !desktopWindows.windows.weather.isMinimized;
+  const roomChatOpen =
+    !!desktopWindows.windows.roomChat?.isOpen && !desktopWindows.windows.roomChat?.isMinimized;
+
+  useEffect(() => {
+    saveDesktopWindowsState(desktopWindows);
+  }, [desktopWindows]);
+
+  useEffect(() => {
+    const handleResize = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      setViewport({ width: w, height: h, isMobile: w < MOBILE_BREAKPOINT_PX });
+      setDesktopWindows(prev => sanitizeDesktopWindowsState(prev, w, h));
+    };
+    window.addEventListener('resize', handleResize);
+    return () => window.removeEventListener('resize', handleResize);
+  }, []);
+
+  // Mobile Virtual Keyboard & visualViewport CSS variables (--vvh, --vv-top, data-kb-open)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const vv = window.visualViewport;
+    const updateViewportVars = () => {
+      const root = document.documentElement;
+      const vvh = vv ? vv.height : window.innerHeight;
+      const vvTop = vv ? vv.offsetTop : 0;
+      root.style.setProperty('--vvh', `${Math.round(vvh)}px`);
+      root.style.setProperty('--vv-top', `${Math.round(vvTop)}px`);
+      const isMob = window.innerWidth < MOBILE_BREAKPOINT_PX;
+      const kbOpen = isMob && !!vv && vv.height < window.innerHeight * 0.78;
+      root.dataset.kbOpen = kbOpen ? 'true' : 'false';
+    };
+    updateViewportVars();
+    window.addEventListener('resize', updateViewportVars);
+    vv?.addEventListener('resize', updateViewportVars);
+    vv?.addEventListener('scroll', updateViewportVars);
+    return () => {
+      window.removeEventListener('resize', updateViewportVars);
+      vv?.removeEventListener('resize', updateViewportVars);
+      vv?.removeEventListener('scroll', updateViewportVars);
+      delete document.documentElement.dataset.kbOpen;
+    };
+  }, []);
+
+  const handleFocusWindow = useCallback((id: ToolWindowId) => {
+    setDesktopWindows(prev => {
+      if (prev.zOrder[prev.zOrder.length - 1] === id && !prev.windows[id].isMinimized) return prev;
+      return bringWindowToFront(prev, id);
+    });
+  }, []);
+
+  const handleMinimizeWindow = useCallback((id: ToolWindowId) => {
+    dopamineControllerRef.current?.notifyWindowMinimize(id);
+    setDesktopWindows(prev => minimizeWindow(prev, id));
+  }, []);
+
+  const handleToggleMaximizeWindow = useCallback((id: ToolWindowId) => {
+    const vp = viewportRef.current;
+    dopamineControllerRef.current?.notifyWindowSnap('top');
+    setDesktopWindows(prev => toggleMaximizeWindow(prev, id, vp.width, vp.height));
+  }, []);
+
+  const handleCloseWindow = useCallback((id: ToolWindowId) => {
+    dopamineControllerRef.current?.notifyWindowClose(id);
+    setDesktopWindows(prev => closeWindow(prev, id));
+  }, []);
+
+  const handleDragStopCommit = useCallback(
+    (id: ToolWindowId, x: number, y: number, snapZone: SnapZone) => {
+      const vp = viewportRef.current;
+      if (snapZone) {
+        dopamineControllerRef.current?.notifyWindowSnap(snapZone);
+      }
+      setDesktopWindows(prev => applyWindowDragStop(prev, id, x, y, snapZone, vp.width, vp.height));
+    },
+    []
+  );
+
+  const handleResizeStopCommit = useCallback((id: ToolWindowId, bounds: WindowBounds) => {
+    const vp = viewportRef.current;
+    setDesktopWindows(prev => applyWindowResizeStop(prev, id, bounds, vp.width, vp.height));
+  }, []);
+
+  const handleToggleToolWindow = useCallback((id: ToolWindowId) => {
+    const vp = viewportRef.current;
+    setDesktopWindows(prev => {
+      const cur = prev.windows[id];
+      const top = getTopFocusedWindowId(prev);
+      if (!cur.isOpen || cur.isMinimized || top !== id) {
+        dopamineControllerRef.current?.notifyWindowOpen(id);
+      } else {
+        dopamineControllerRef.current?.notifyWindowClose(id);
+      }
+      return toggleToolFromShortcutOrMenu(prev, id, vp.width, vp.height);
+    });
+  }, []);
+
+  const handleOpenOrRestoreToolWindow = useCallback((id: ToolWindowId) => {
+    const vp = viewportRef.current;
+    setDesktopWindows(prev => {
+      const cur = prev.windows[id];
+      if (!cur.isOpen || cur.isMinimized) {
+        dopamineControllerRef.current?.notifyWindowOpen(id);
+      }
+      return openOrRestoreWindow(prev, id, vp.width, vp.height);
+    });
+  }, []);
+
+  const handleDockWindowClick = useCallback((id: ToolWindowId) => {
+    const vp = viewportRef.current;
+    setDesktopWindows(prev => {
+      const cur = prev.windows[id];
+      const top = getTopFocusedWindowId(prev);
+      if (!cur.isOpen || cur.isMinimized || top !== id) {
+        dopamineControllerRef.current?.notifyWindowOpen(id);
+      } else {
+        dopamineControllerRef.current?.notifyWindowMinimize(id);
+      }
+      return toggleToolFromDock(prev, id, vp.width, vp.height);
+    });
+  }, []);
+
+  const [weatherSummary, setWeatherSummary] = useState<WeatherSummary | null>(getStoredWeatherSummary);
   const [musicMuted, setMusicMuted] = useState(false);
   const [musicTelemetry, setMusicTelemetry] = useState<MusicPlaybackTelemetry>({
     currentTime: 0,
@@ -229,6 +443,13 @@ export const App: React.FC = () => {
     buffering: false,
   });
   const musicPlayerRef = useRef<YouTubeMusicPlayerHandle>(null);
+  const [musicQueue, setMusicQueue] = useState<MusicQueueState>(() => loadMusicQueueState());
+  const musicQueueRef = useRef(musicQueue);
+  musicQueueRef.current = musicQueue;
+  const handleUpdateMusicQueue = useCallback((next: MusicQueueState) => {
+    setMusicQueue(next);
+    saveMusicQueueState(next);
+  }, []);
   const [roomsOpen, setRoomsOpen] = useState(false);
   const roomsOpenRef = useRef(roomsOpen);
   roomsOpenRef.current = roomsOpen;
@@ -249,6 +470,13 @@ export const App: React.FC = () => {
   const [activeRoomTab, setActiveRoomTab] = useState<'members' | 'chat'>('members');
   const activeRoomTabRef = useRef(activeRoomTab);
   activeRoomTabRef.current = activeRoomTab;
+  const [followRoomSpace, setFollowRoomSpace] = useState<boolean>(true);
+  const [roomSpaceMuted, setRoomSpaceMuted] = useState<boolean>(true);
+  const [roomSpaceVolume, setRoomSpaceVolume] = useState<number>(35);
+  const [spacePlaybackSample, setSpacePlaybackSample] = useState<{
+    currentTime: number;
+    duration: number;
+  }>({ currentTime: 0, duration: 0 });
   const [lastRoomReadAt, setLastRoomReadAt] = useState<number>(() => Date.now());
   const [roomChatMuted, setRoomChatMuted] = useState<boolean>(() => {
     try {
@@ -281,8 +509,6 @@ export const App: React.FC = () => {
     if (typeof window === 'undefined') return null;
     return extractInviteRoomCode(window.location.search);
   });
-  const [sprintCountdownSec, setSprintCountdownSec] = useState(0);
-  const firedSprintsRef = useRef<Set<number>>(new Set());
   const [ownRoomTaskText, setOwnRoomTaskText] = useState<string | undefined>(undefined);
   const [ownRoomTaskDone, setOwnRoomTaskDone] = useState<boolean>(false);
 
@@ -370,6 +596,16 @@ export const App: React.FC = () => {
     });
   }, []);
 
+  const handleUpdateDopamineStats = useCallback(
+    (next: DopamineProfileStats) => {
+      const clean = sanitizeDopamineStats(next);
+      setDopamineStats(clean);
+      Store.saveDopamineStats(clean);
+      queueOrPushDomains({ dopamine: clean });
+    },
+    [queueOrPushDomains]
+  );
+
   const handleForceSync = useCallback(async (): Promise<boolean> => {
     const user = auth.currentUser;
     if (!user) return false;
@@ -386,6 +622,7 @@ export const App: React.FC = () => {
       customSavedLinks: getSavedLinks(),
       customPresets: presetsRef.current,
       customFocusStats: Store.loadFocusStats(),
+      customDopamine: dopamineStatsRef.current,
     });
   }, []);
 
@@ -514,11 +751,13 @@ export const App: React.FC = () => {
           setTasks([]);
           setTodos([]);
           setTodoPrefs(DEFAULT_TODO_PREFS);
+          setDopamineStats({ ...DEFAULT_DOPAMINE_STATS });
           setNotes('');
           setPresets(DEFAULT_PRESETS);
           sessionsRef.current = [];
-          setStudyBotOpen(false);
-          setTodoOpen(false);
+          setDesktopWindows(
+            createInitialDesktopWindowsState(viewportRef.current.width, viewportRef.current.height)
+          );
         }
         setCurrentUser(null);
         setAuthChecking(false);
@@ -539,6 +778,7 @@ export const App: React.FC = () => {
         setTasks([]);
         setTodos([]);
         setTodoPrefs(DEFAULT_TODO_PREFS);
+        setDopamineStats({ ...DEFAULT_DOPAMINE_STATS });
         setNotes('');
         setPresets(DEFAULT_PRESETS);
         sessionsRef.current = [];
@@ -582,6 +822,9 @@ export const App: React.FC = () => {
                 if (domain === 'timer') pendingPatch.timer = timerRef.current;
                 if (domain === 'pomodoro') {
                   pendingPatch.pomodoro = buildPomodoroSnapshot(settingsRef.current, timerRef.current);
+                }
+                if (domain === 'dopamine') {
+                  pendingPatch.dopamine = dopamineStatsRef.current;
                 }
               }
               pushCloudDomains(user.uid, pendingPatch);
@@ -666,6 +909,12 @@ export const App: React.FC = () => {
               }
             }
           },
+          onDopamine: remoteDopamine => {
+            if (dirtyDomainsRef.current.has('dopamine')) return;
+            const clean = sanitizeDopamineStats(remoteDopamine);
+            setDopamineStats(clean);
+            Store.saveDopamineStats(clean);
+          },
           onNotes: remoteNotes => {
             if (dirtyDomainsRef.current.has('notes')) return;
             if (typeof remoteNotes === 'string') {
@@ -709,6 +958,16 @@ export const App: React.FC = () => {
     };
   }, [addToast, buildPomodoroSnapshot, queueOrPushDomains]);
 
+  // Launch Notification on App Open
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      addToast(
+        '🚀 PEAKUS v1.0 is live — Season 1 Levels, Flex Profiles, Study Rooms & Spaces are ready! ✨'
+      );
+    }, 900);
+    return () => clearTimeout(timer);
+  }, [addToast]);
+
   // Update Document Title
   useEffect(() => {
     if (timerState.status === 'running') {
@@ -727,6 +986,116 @@ export const App: React.FC = () => {
     return computeStats(sessions, tasks, settings.timer.streakGoal);
   }, [sessions, tasks, settings.timer.streakGoal, statsVersion]);
   const streakCount = computedStats.currentStreak;
+
+  const seasonLevel = React.useMemo(() => {
+    void statsVersion;
+    return computeSeasonLevel(sessions, settings.timer.streakGoal);
+  }, [sessions, settings.timer.streakGoal, statsVersion]);
+  const seasonLevelRef = useRef(seasonLevel);
+  seasonLevelRef.current = seasonLevel;
+
+  // Notify user if breaking daily streaks recently deducted Season levels
+  useEffect(() => {
+    const p = seasonLevel.streakPenaltyLevels;
+    if (p <= 0) return;
+    try {
+      const key = 'peakus.last_streak_penalty';
+      const prev = Number(localStorage.getItem(key) || '0');
+      if (p > prev) {
+        localStorage.setItem(key, String(p));
+        addToast(
+          `⚠️ Streak lost! Subtracted -${p} Season Level${p > 1 ? 's' : ''} (max -5 penalty). Lock back in!`,
+          'err'
+        );
+      }
+    } catch {}
+  }, [seasonLevel.streakPenaltyLevels, addToast]);
+
+  const [profileMetaVersion, setProfileMetaVersion] = useState(0);
+  useEffect(() => {
+    let active = true;
+    const bump = () => {
+      queueMicrotask(() => {
+        if (active) setProfileMetaVersion(v => v + 1);
+      });
+    };
+    window.addEventListener('peakus:profile-meta-updated', bump);
+    return () => {
+      active = false;
+      window.removeEventListener('peakus:profile-meta-updated', bump);
+    };
+  }, []);
+
+  const profileFlexStats = React.useMemo(() => {
+    void profileMetaVersion;
+    const localMeta = loadLocalProfileMeta();
+    return computeProfileStats(
+      sessions,
+      streakCount,
+      settings.timer.streakGoal,
+      localMeta.highestLevel
+    );
+  }, [sessions, streakCount, settings.timer.streakGoal, profileMetaVersion]);
+
+  useEffect(() => {
+    const localMeta = loadLocalProfileMeta();
+    if (profileFlexStats.highestLevel > localMeta.highestLevel) {
+      saveLocalProfileMeta({ ...localMeta, highestLevel: profileFlexStats.highestLevel });
+    }
+  }, [profileFlexStats.highestLevel]);
+
+  const profileSnapshot = React.useMemo<RoomMemberProfileSnapshot>(() => {
+    void profileMetaVersion;
+    const localMeta = loadLocalProfileMeta();
+    return {
+      highestLevel: Math.max(profileFlexStats.highestLevel, localMeta.highestLevel),
+      bio: localMeta.bio,
+      avatarEmoji: localMeta.avatarEmoji,
+      avatarPhotoUrl: localMeta.avatarPhotoUrl,
+      totalFocusHours: profileFlexStats.rawFocusHours,
+      hardcorePercent: profileFlexStats.hardcorePercent,
+      streakDays: profileFlexStats.streakDays,
+    };
+  }, [profileFlexStats, profileMetaVersion]);
+  const profileSnapshotRef = useRef(profileSnapshot);
+  profileSnapshotRef.current = profileSnapshot;
+
+  // Keep /publicProfiles/{uid} synchronized cleanly in Firestore
+  useEffect(() => {
+    if (!currentUser || authChecking) return;
+    const timer = setTimeout(() => {
+      const localMeta = loadLocalProfileMeta();
+      const displayName =
+        settingsRef.current.name?.trim() ||
+        currentUser.displayName?.trim() ||
+        currentUser.email?.split('@')[0] ||
+        'Peakus Scholar';
+      syncMyPublicProfile({
+        displayName,
+        bio: localMeta.bio,
+        avatarEmoji: localMeta.avatarEmoji,
+        avatarPhotoUrl: localMeta.avatarPhotoUrl,
+        level: profileFlexStats.level,
+        highestLevel: Math.max(profileFlexStats.highestLevel, localMeta.highestLevel),
+        rawFocusHours: profileFlexStats.rawFocusHours,
+        hardcorePercent: profileFlexStats.hardcorePercent,
+        streakDays: profileFlexStats.streakDays,
+        sessionsCount: profileFlexStats.sessionsCount,
+      }).catch(() => {});
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [
+    currentUser,
+    authChecking,
+    settings.name,
+    profileFlexStats.level,
+    profileFlexStats.highestLevel,
+    profileFlexStats.rawFocusHours,
+    profileFlexStats.hardcorePercent,
+    profileFlexStats.streakDays,
+    profileFlexStats.sessionsCount,
+    profileMetaVersion,
+  ]);
 
   // Broadcast timer update to room ONLY if user is Host and room is in synced mode
   const broadcastIfHost = useCallback((nextTimer: TimerState) => {
@@ -768,6 +1137,30 @@ export const App: React.FC = () => {
     queuedBreakChatCountRef.current = 0;
   }, []);
 
+  const handlePopoutRoomChat = useCallback(() => {
+    setTasksOpen(false);
+    setSoundsOpen(false);
+    setMusicOpen(false);
+    setRoomsOpen(false);
+    setSettingsOpen(false);
+    handleOpenOrRestoreToolWindow('roomChat');
+    handleMarkRoomChatRead();
+  }, [handleOpenOrRestoreToolWindow, handleMarkRoomChatRead]);
+
+  const handleToggleRoomChatWindow = useCallback(() => {
+    setTasksOpen(false);
+    setSoundsOpen(false);
+    setMusicOpen(false);
+    setRoomsOpen(false);
+    setSettingsOpen(false);
+    const cur = desktopWindowsRef.current.windows.roomChat;
+    const willOpen = !cur?.isOpen || cur?.isMinimized;
+    handleToggleToolWindow('roomChat');
+    if (willOpen) {
+      handleMarkRoomChatRead();
+    }
+  }, [handleToggleToolWindow, handleMarkRoomChatRead]);
+
   // Handle ?room=CODE invite link automatically
   useEffect(() => {
     if (!pendingInviteRoomCode) return;
@@ -801,12 +1194,25 @@ export const App: React.FC = () => {
           : 'break'
         : 'idle';
 
+    const curTimer = timerRef.current;
+    const joinTimerSnapshot = {
+      phase: curTimer.phase,
+      remainingMs:
+        curTimer.status === 'running' && curTimer.targetEndTime
+          ? Math.max(0, curTimer.targetEndTime - Date.now())
+          : curTimer.remainingMs,
+      targetEndAt: curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+    };
+
     joinStudyRoom(
       pendingInviteRoomCode,
       status,
       activeTask?.title,
       computedStats.todayFocusMs,
-      !!settingsRef.current.timer.hardcoreMode
+      !!settingsRef.current.timer.hardcoreMode,
+      seasonLevelRef.current.level,
+      profileSnapshotRef.current,
+      joinTimerSnapshot
     )
       .then(({ room }) => {
         if (cancelled) return;
@@ -839,13 +1245,25 @@ export const App: React.FC = () => {
             : 'break'
           : 'idle';
       const visibleTask = ownRoomTaskText !== undefined ? ownRoomTaskText : activeTask?.title;
+      const curTimer = timerRef.current;
+      const snapRemaining =
+        curTimer.status === 'running' && curTimer.targetEndTime
+          ? Math.max(0, curTimer.targetEndTime - Date.now())
+          : curTimer.remainingMs;
       updateMemberPresence(
         currentRoomCode,
         status,
         visibleTask,
         computedStats.todayFocusMs,
         !!settings.timer.hardcoreMode,
-        ownRoomTaskDone
+        ownRoomTaskDone,
+        seasonLevelRef.current.level,
+        profileSnapshotRef.current,
+        {
+          phase: curTimer.phase,
+          remainingMs: snapRemaining,
+          targetEndAt: curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+        }
       ).catch(() => {});
     };
     sendPresence();
@@ -860,15 +1278,19 @@ export const App: React.FC = () => {
     ownRoomTaskDone,
     computedStats.todayFocusMs,
     settings.timer.hardcoreMode,
+    seasonLevel.level,
+    profileSnapshot,
   ]);
 
   // Centralized real-time room, members, and chat subscriptions + notifications
   useEffect(() => {
     if (!currentRoomCode || !auth.currentUser) {
+      if (isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
+        return;
+      }
       setActiveRoom(null);
       setRoomMembers([]);
       setRoomMessages([]);
-      setSprintCountdownSec(0);
       return;
     }
 
@@ -881,6 +1303,7 @@ export const App: React.FC = () => {
         setActiveRoom(null);
         setRoomMembers([]);
         setRoomMessages([]);
+        setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
         addToast('The study room was closed by the host.', 'err');
         return;
       }
@@ -890,6 +1313,7 @@ export const App: React.FC = () => {
         setActiveRoom(null);
         setRoomMembers([]);
         setRoomMessages([]);
+        setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
         addToast('You were removed from the study room by the host.', 'err');
         return;
       }
@@ -952,8 +1376,12 @@ export const App: React.FC = () => {
           if (msg.senderId === myUid || msg.type === 'system') continue;
 
           const chatVisible =
-            (roomsOpenRef.current || settingsOpenRef.current) &&
-            activeRoomTabRef.current === 'chat';
+            ((roomsOpenRef.current || settingsOpenRef.current) &&
+              activeRoomTabRef.current === 'chat') ||
+            !!(
+              desktopWindowsRef.current.windows.roomChat?.isOpen &&
+              !desktopWindowsRef.current.windows.roomChat?.isMinimized
+            );
 
           if (!roomChatMutedRef.current && (msg.type === 'reaction' || msg.type === 'nudge')) {
             setFloatingReactionPop({
@@ -1025,69 +1453,6 @@ export const App: React.FC = () => {
     }
   }, [timerState.phase, addToast]);
 
-  // Synchronized 60s Sprint Countdown Watcher
-  useEffect(() => {
-    const sprintAt = activeRoom?.sprintStartAt;
-    if (!sprintAt || !currentRoomCode) {
-      setSprintCountdownSec(0);
-      return;
-    }
-
-    const checkSprint = () => {
-      const state = formatSprintCountdown(sprintAt, Date.now());
-      setSprintCountdownSec(state.secondsLeft);
-
-      if (state.ready && !firedSprintsRef.current.has(sprintAt)) {
-        firedSprintsRef.current.add(sprintAt);
-        const now = Date.now();
-        const dur = getPhaseDuration('focus', settingsRef.current);
-        const isHost = activeRoom?.hostId === auth.currentUser?.uid;
-
-        if (isHost) {
-          updateRoomSettings(currentRoomCode, { sprintStartAt: null }).catch(() => {});
-          const nextState: TimerState = {
-            ...timerRef.current,
-            status: 'running',
-            phase: 'focus',
-            remainingMs: dur,
-            durationMs: dur,
-            targetEndTime: now + dur,
-            startedAt: now,
-            sessionStartedAt: now,
-            interrupted: false,
-          };
-          setTimerState(nextState);
-          Store.saveTimer(nextState);
-          if (activeRoom?.timerMode === 'synced') {
-            broadcastRoomTimer(currentRoomCode, nextState).catch(() => {});
-          }
-          addToast('🚀 Synchronized Sprint started — lock in!');
-        } else if (activeRoom?.timerMode === 'independent' && timerRef.current.status === 'idle') {
-          const nextState: TimerState = {
-            ...timerRef.current,
-            status: 'running',
-            phase: 'focus',
-            remainingMs: dur,
-            durationMs: dur,
-            targetEndTime: now + dur,
-            startedAt: now,
-            sessionStartedAt: now,
-            interrupted: false,
-          };
-          setTimerState(nextState);
-          Store.saveTimer(nextState);
-          addToast('🚀 Room Sprint started — lock in!');
-        } else {
-          addToast('🚀 Room Sprint started!');
-        }
-      }
-    };
-
-    checkSprint();
-    const interval = setInterval(checkSprint, 500);
-    return () => clearInterval(interval);
-  }, [activeRoom?.sprintStartAt, activeRoom?.hostId, activeRoom?.timerMode, currentRoomCode, getPhaseDuration, addToast]);
-
   const roomUnreadCount = React.useMemo(() => {
     return computeUnreadMessagesCount(roomMessages, currentUser?.uid, lastRoomReadAt);
   }, [roomMessages, currentUser?.uid, lastRoomReadAt]);
@@ -1109,6 +1474,8 @@ export const App: React.FC = () => {
       const currentLang = currentS.language || 'en';
       const now = Date.now();
       const dateKey = toLocalDateKey(now);
+      const isHardcoreRun = !!tSettings.hardcoreMode;
+      const prevSeasonLevel = seasonLevelRef.current.level;
 
       // Record completed session in history
       const newSession: Session = {
@@ -1119,12 +1486,25 @@ export const App: React.FC = () => {
         end: now,
         ms: durationMs,
         completed: true,
+        hardcore: prevPhase === 'focus' ? isHardcoreRun : false,
         taskId: prevPhase === 'focus' && activeTask ? activeTask.id : null,
         title: prevPhase === 'focus' ? (activeTask ? activeTask.title : tSettings.label || 'Focus') : '',
       };
       const nextSessions = [newSession, ...sessionsRef.current];
       setSessions(nextSessions);
       Store.saveSessions(nextSessions);
+
+      if (prevPhase === 'focus') {
+        const nextSeason = computeSeasonLevel(nextSessions, tSettings.streakGoal);
+        if (nextSeason.level > prevSeasonLevel) {
+          dopamineAudio.playLevelUp();
+          addToast(
+            `⬆️ Season 1 Level Up! Lv.${nextSeason.level} (${nextSeason.tier.name})${
+              isHardcoreRun ? ' · 🔥 2.5× Hardcore Boost!' : ''
+            }`
+          );
+        }
+      }
 
       // Log completed focus duration and session count to daily historical stats (keyed by YYYY-MM-DD)
       const currentFocusStats = Store.loadFocusStats();
@@ -1167,6 +1547,11 @@ export const App: React.FC = () => {
 
       // Play alert sound
       audioX.playAlert(tSettings.sound, tSettings.volume);
+
+      // Fire full-screen dopamine celebration when a focus session finishes
+      if (prevPhase === 'focus') {
+        dopamineControllerRef.current?.celebrateSessionComplete(durationMs);
+      }
 
       // If flowMode is enabled (and NOT Hardcore Mode) and focus session ended, ask if user wants to continue their flow (+10 min)
       if (prevPhase === 'focus' && tSettings.flowMode && !tSettings.hardcoreMode) {
@@ -1329,16 +1714,198 @@ export const App: React.FC = () => {
     [sessions, activeTask, getPhaseDuration, addToast, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]
   );
 
-  // Expose test trigger in window
+  // Expose test triggers in window
   useEffect(() => {
     (window as any).__expireTimerForTesting = () => {
       const cur = timerRef.current;
       handleSegmentEnd(cur.phase || 'focus', cur.durationMs || 25 * 60 * 1000);
     };
+    (window as any).__seedDemoRoomForTesting = (opts?: { asHost?: boolean }) => {
+      const asHost = opts?.asHost ?? true;
+      const now = Date.now();
+      const demoCode = 'PEAK99';
+      const myName = settingsRef.current.name?.trim() || 'You';
+      setCurrentRoomCode(demoCode);
+      setActiveRoom({
+        code: demoCode,
+        name: 'Deep Focus Hall',
+        hostId: asHost ? 'local-preview-you' : 'demo-host',
+        hostName: asHost ? myName : 'Alex',
+        timerMode: 'synced',
+        sharedSpace: null,
+        timer: {
+          status: 'running',
+          phase: 'focus',
+          remainingMs: 22 * 60 * 1000,
+          durationMs: 25 * 60 * 1000,
+          cycle: 1,
+          targetEndTime: now + 22 * 60 * 1000,
+          startedAt: now - 3 * 60 * 1000,
+        },
+        createdAt: now - 300000,
+        updatedAt: now,
+      });
+      setRoomMembers([
+        {
+          userId: 'demo-host',
+          displayName: 'Alex',
+          status: 'focusing',
+          timerPhase: 'focus',
+          timerRemainingMs: 18 * 60 * 1000,
+          timerTargetEndAt: now + 18 * 60 * 1000 + 42000,
+          currentTask: 'Linear Algebra Ch. 4',
+          level: 64,
+          highestLevel: 68,
+          bio: 'Differential equations & espresso.',
+          avatarEmoji: '⚡',
+          totalFocusHours: 112.4,
+          hardcorePercent: 42,
+          streakDays: 19,
+          todayFocusMs: 45 * 60 * 1000,
+          isHost: !asHost,
+          joinedAt: now - 300000,
+          lastActive: now,
+        },
+        {
+          userId: 'demo-maya',
+          displayName: 'Maya',
+          status: 'focusing',
+          timerPhase: 'focus',
+          timerRemainingMs: 12 * 60 * 1000,
+          timerTargetEndAt: now + 12 * 60 * 1000 + 15000,
+          currentTask: 'Organic Chem Mechanisms',
+          hardcoreMode: true,
+          level: 142,
+          highestLevel: 149,
+          bio: 'MCAT sprint · Hardcore runs only.',
+          avatarEmoji: '🔥',
+          totalFocusHours: 486.0,
+          hardcorePercent: 78,
+          streakDays: 54,
+          todayFocusMs: 95 * 60 * 1000,
+          isHost: false,
+          joinedAt: now - 200000,
+          lastActive: now,
+        },
+        {
+          userId: 'demo-sam',
+          displayName: 'Sam',
+          status: 'break',
+          timerPhase: 'short',
+          timerRemainingMs: 0,
+          timerTargetEndAt: now - 4 * 60 * 1000,
+          currentTask: 'Algorithms Problem Set',
+          level: 28,
+          highestLevel: 28,
+          bio: 'Totally just a 5-minute break.',
+          avatarEmoji: '☕',
+          totalFocusHours: 41.5,
+          hardcorePercent: 18,
+          streakDays: 6,
+          todayFocusMs: 30 * 60 * 1000,
+          isHost: false,
+          joinedAt: now - 160000,
+          lastActive: now,
+        },
+        {
+          userId: 'local-preview-you',
+          displayName: myName,
+          status: 'focusing',
+          timerPhase: 'focus',
+          timerRemainingMs: 22 * 60 * 1000,
+          timerTargetEndAt: now + 22 * 60 * 1000,
+          currentTask: 'Building Peakus',
+          level: seasonLevelRef.current.level,
+          ...profileSnapshotRef.current,
+          todayFocusMs: 25 * 60 * 1000,
+          isHost: asHost,
+          joinedAt: now - 120000,
+          lastActive: now,
+        },
+      ]);
+      setRoomMessages([
+        {
+          id: 'demo-msg-1',
+          senderId: 'system',
+          senderName: 'System',
+          text: 'Welcome to Deep Focus Hall! 25m sprint in progress.',
+          type: 'system',
+          createdAt: now - 120000,
+        },
+        {
+          id: 'demo-msg-2',
+          senderId: 'demo-host',
+          senderName: 'Alex',
+          text: 'Locked in for the next 25m — let’s crush it!',
+          type: 'chat',
+          createdAt: now - 60000,
+        },
+      ]);
+    };
     return () => {
       delete (window as any).__expireTimerForTesting;
+      delete (window as any).__seedDemoRoomForTesting;
     };
   }, [handleSegmentEnd]);
+
+  const handleSelectRoomSpace = useCallback(
+    async (space: RoomSpace | null) => {
+      if (!currentRoomCode) return;
+      const myName = settingsRef.current.name?.trim() || 'You';
+      if (!auth.currentUser && isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
+        const now = Date.now();
+        const nextSpace = space
+          ? { ...space, setByUid: 'local-preview-you', setByName: myName, updatedAt: now }
+          : null;
+        setActiveRoom(prev => (prev ? { ...prev, sharedSpace: nextSpace, updatedAt: now } : prev));
+        setFollowRoomSpace(true);
+        setRoomMessages(prev => [
+          ...prev,
+          {
+            id: uid('sys-space'),
+            senderId: 'system',
+            senderName: myName,
+            text: nextSpace
+              ? `🌄 ${myName} set the room space to "${nextSpace.title}"`
+              : `🎨 ${myName} cleared the shared room space.`,
+            type: 'system',
+            createdAt: now,
+          },
+        ]);
+        addToast(nextSpace ? `🌄 Room space set to "${nextSpace.title}" — your personal theme stays untouched!` : 'Shared room space cleared.');
+        return;
+      }
+
+      await updateRoomSpace(currentRoomCode, space);
+      setFollowRoomSpace(true);
+      addToast(space ? `🌄 Room space set to "${space.title}" for everyone!` : 'Shared room space cleared.');
+    },
+    [currentRoomCode, isLocalPreviewBypass, addToast]
+  );
+
+  // Audio Collision Guard: auto-mute shared Room Space when StudyTube or YouTube Music is active
+  const studyTubeActive =
+    desktopWindows.windows.studyTube.isOpen && !desktopWindows.windows.studyTube.isMinimized;
+  const musicActive = !!settings.music?.playing;
+  const spaceAudioBlockedBy: SpaceAudioBlocker = musicActive
+    ? 'music'
+    : studyTubeActive
+      ? 'studyTube'
+      : null;
+
+  useEffect(() => {
+    if (spaceAudioBlockedBy && activeRoom?.sharedSpace && !roomSpaceMuted) {
+      setRoomSpaceMuted(true);
+    }
+  }, [spaceAudioBlockedBy, activeRoom?.sharedSpace, roomSpaceMuted]);
+
+  // Re-assert personal YouTube Music player volume whenever returning to Home/Focus/Ambient
+  useEffect(() => {
+    if (settings.mode === 'spaces' || !settings.music?.playing) return;
+    const personalVol = clampVolume(settings.music?.volume ?? 70);
+    musicPlayerRef.current?.setVolume(personalVol);
+    musicPlayerRef.current?.setMuted(musicMuted || personalVol === 0);
+  }, [settings.mode, settings.music?.playing, settings.music?.volume, musicMuted]);
 
   // Flow Continuation Handlers
   const handleContinueFlow = useCallback(() => {
@@ -1575,7 +2142,7 @@ export const App: React.FC = () => {
         todos: res.nextTodos,
         ...(nextModeSettings ? { settings: nextModeSettings } : {}),
       });
-      setTodoOpen(false);
+      setDesktopWindows(prev => closeWindow(prev, 'todo'));
       addToast(`🎯 Pinned to timer: ${todo.title}`);
     },
     [queueOrPushDomains, addToast]
@@ -1817,6 +2384,7 @@ export const App: React.FC = () => {
         end: now,
         ms: elapsed,
         completed: false,
+        hardcore: !!settingsRef.current.timer.hardcoreMode,
         taskId: activeTask ? activeTask.id : null,
         title: activeTask ? activeTask.title : settingsRef.current.timer.label || 'Focus',
       };
@@ -2153,15 +2721,6 @@ export const App: React.FC = () => {
       pomodoro: buildPomodoroSnapshot(unlocked, resetTimer),
     });
 
-    if (currentRoomCode && auth.currentUser && activeRoomRef.current?.groupHardcore) {
-      const senderName = getCurrentUserName();
-      sendRoomMessage(
-        currentRoomCode,
-        `💀 ${senderName} quit Group Hardcore Mode at ${completedBeforeQuit}/${HARDCORE_REQUIRED_SESSIONS}.`,
-        'system'
-      ).catch(() => {});
-    }
-
     const lines = await loadHumiliationLines();
     const line = pickRandomHumiliationLine(lines);
     setHumiliationModal({
@@ -2226,9 +2785,9 @@ export const App: React.FC = () => {
         notesOpen ||
         musicOpen ||
         settingsOpen ||
-        studyBotOpen ||
         calculatorOpen ||
         todoOpen ||
+        weatherOpen ||
         roomsOpen ||
         confirmModal?.open ||
         humiliationModal.open
@@ -2264,9 +2823,9 @@ export const App: React.FC = () => {
     notesOpen,
     musicOpen,
     settingsOpen,
-    studyBotOpen,
     calculatorOpen,
     todoOpen,
+    weatherOpen,
     roomsOpen,
     confirmModal,
   ]);
@@ -2281,32 +2840,21 @@ export const App: React.FC = () => {
           setRoomsOpen(false);
           return;
         }
-        if (todoOpen) {
-          e.preventDefault();
-          setTodoOpen(false);
-          return;
-        }
-        if (calculatorOpen) {
-          e.preventDefault();
-          setCalculatorOpen(false);
-          return;
-        }
-        if (studyBotOpen) {
-          e.preventDefault();
-          setStudyBotOpen(false);
-          return;
-        }
         if (settingsOpen) {
           e.preventDefault();
           setSettingsOpen(false);
           return;
         }
-        if (tasksOpen || soundsOpen || notesOpen || musicOpen) {
+        if (tasksOpen || soundsOpen || musicOpen) {
           e.preventDefault();
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
+          return;
+        }
+        if (focusedToolWindow) {
+          e.preventDefault();
+          handleCloseWindow(focusedToolWindow);
           return;
         }
         if (zenMode) {
@@ -2324,7 +2872,32 @@ export const App: React.FC = () => {
       if (settingsOpen || roomsOpen || confirmModal?.open || humiliationModal.open) return;
       const k = e.key.toLowerCase();
       const onBtn = tag === 'button' || tag === 'a';
-      if (calculatorOpen && /^[0-9+\-*/%.^()=]$/.test(e.key)) {
+      if (focusedToolWindow === 'calculator' && /^[0-9+\-*/%.^()=]$/.test(e.key)) {
+        return;
+      }
+      if (
+        focusedToolWindow === 'studyTube' &&
+        [
+          ' ',
+          'c',
+          'f',
+          'j',
+          'k',
+          'l',
+          'm',
+          'b',
+          '[',
+          ']',
+          '=',
+          '+',
+          '-',
+          '0',
+          'arrowleft',
+          'arrowright',
+          'arrowup',
+          'arrowdown',
+        ].includes(k)
+      ) {
         return;
       }
       if (k === ' ' && !onBtn) {
@@ -2342,69 +2915,58 @@ export const App: React.FC = () => {
         setRoomsOpen(prev => !prev);
         setTasksOpen(false);
         setSoundsOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
-        setStudyBotOpen(false);
-        setCalculatorOpen(false);
-        setTodoOpen(false);
       } else if (k === 't') {
         setTasksOpen(prev => !prev);
         setSoundsOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
-        setStudyBotOpen(false);
-        setCalculatorOpen(false);
-        setTodoOpen(false);
       } else if (k === 'm') {
         setSoundsOpen(prev => !prev);
         setTasksOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
-        setStudyBotOpen(false);
-        setCalculatorOpen(false);
-        setTodoOpen(false);
       } else if (k === '1') {
         handleUpdateSettings({ ...settingsRef.current, mode: 'home' as ModeKey }, 'mode');
       } else if (k === '2') {
         handleUpdateSettings({ ...settingsRef.current, mode: 'focus' as ModeKey }, 'mode');
       } else if (k === '3') {
         handleUpdateSettings({ ...settingsRef.current, mode: 'ambient' as ModeKey }, 'mode');
+      } else if (k === '4') {
+        handleUpdateSettings({ ...settingsRef.current, mode: 'spaces' as ModeKey }, 'mode');
       } else if (k === ',') {
         setSettingsOpen(prev => !prev);
         setTasksOpen(false);
         setSoundsOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
-        setStudyBotOpen(false);
-        setCalculatorOpen(false);
-        setTodoOpen(false);
-      } else if (k === 'b') {
-        setStudyBotOpen(prev => !prev);
-        setTasksOpen(false);
-        setSoundsOpen(false);
-        setNotesOpen(false);
-        setMusicOpen(false);
-        setSettingsOpen(false);
-        setCalculatorOpen(false);
-        setTodoOpen(false);
       } else if (k === 'c') {
-        setCalculatorOpen(prev => !prev);
         setTasksOpen(false);
         setSoundsOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
         setSettingsOpen(false);
-        setStudyBotOpen(false);
-        setTodoOpen(false);
+        handleToggleToolWindow('calculator');
       } else if (k === 'l') {
-        setTodoOpen(prev => !prev);
         setTasksOpen(false);
         setSoundsOpen(false);
-        setNotesOpen(false);
         setMusicOpen(false);
         setSettingsOpen(false);
-        setStudyBotOpen(false);
-        setCalculatorOpen(false);
+        handleToggleToolWindow('todo');
+      } else if (k === 'w') {
+        setTasksOpen(false);
+        setSoundsOpen(false);
+        setMusicOpen(false);
+        setSettingsOpen(false);
+        handleToggleToolWindow('weather');
+      } else if (k === 'y') {
+        setTasksOpen(false);
+        setSoundsOpen(false);
+        setMusicOpen(false);
+        setSettingsOpen(false);
+        handleToggleToolWindow('studyTube');
+      } else if (k === 'p') {
+        setTasksOpen(false);
+        setSoundsOpen(false);
+        setMusicOpen(false);
+        setSettingsOpen(false);
+        handleToggleToolWindow('pdfStudio');
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -2414,11 +2976,8 @@ export const App: React.FC = () => {
     roomsOpen,
     tasksOpen,
     soundsOpen,
-    notesOpen,
     musicOpen,
-    studyBotOpen,
-    calculatorOpen,
-    todoOpen,
+    focusedToolWindow,
     confirmModal,
     humiliationModal.open,
     settings,
@@ -2427,6 +2986,8 @@ export const App: React.FC = () => {
     handleUpdateSettings,
     handleResetTimer,
     handleSkipTimer,
+    handleCloseWindow,
+    handleToggleToolWindow,
   ]);
 
   const handleMusicVolumeChange = useCallback(
@@ -2463,6 +3024,114 @@ export const App: React.FC = () => {
   const handleSeekMusic = useCallback((seconds: number) => {
     musicPlayerRef.current?.seekTo(seconds);
   }, []);
+
+  const handleAdvanceMusicQueue = useCallback(
+    (forceSkip = false) => {
+      const cur = settingsRef.current;
+      const nextTrack = resolveNextQueuedTrack(
+        musicQueueRef.current,
+        cur.music?.youtubeId || '',
+        forceSkip
+      );
+      if (!nextTrack) return;
+      handleUpdateSettings(
+        {
+          ...cur,
+          music: {
+            ...cur.music,
+            youtubeId: nextTrack.youtubeId,
+            title: nextTrack.title,
+            streamUrl: buildYouTubeWatchUrl(nextTrack.youtubeId),
+            playing: true,
+          },
+        },
+        'music'
+      );
+      addToast(`Up Next: ${nextTrack.title}`);
+    },
+    [handleUpdateSettings, addToast]
+  );
+
+  const handlePauseBlockingAudio = useCallback(() => {
+    if (musicActive) {
+      const cur = settingsRef.current;
+      handleUpdateSettings(
+        {
+          ...cur,
+          music: {
+            ...cur.music,
+            playing: false,
+          },
+        },
+        'music.playing'
+      );
+      addToast('Personal Music paused — you can now turn up Space audio!');
+      return;
+    }
+    if (studyTubeActive) {
+      handleMinimizeWindow('studyTube');
+      addToast('StudyTube minimized — you can now turn up Space audio!');
+    }
+  }, [musicActive, studyTubeActive, handleUpdateSettings, addToast, handleMinimizeWindow]);
+
+  const handleToggleSpaceMuted = useCallback(() => {
+    if (roomSpaceMuted && spaceAudioBlockedBy) {
+      const msg = getSpaceAudioBlockMessage(spaceAudioBlockedBy);
+      if (msg) addToast(msg, 'err');
+      return;
+    }
+    setRoomSpaceMuted(prev => !prev);
+  }, [roomSpaceMuted, spaceAudioBlockedBy, addToast]);
+
+  const handleChangeSpaceVolume = useCallback(
+    (vol: number) => {
+      const clamped = Math.max(0, Math.min(100, Math.round(vol)));
+      if (clamped > 0 && spaceAudioBlockedBy) {
+        const msg = getSpaceAudioBlockMessage(spaceAudioBlockedBy);
+        if (msg) addToast(msg, 'err');
+        return;
+      }
+      setRoomSpaceVolume(clamped);
+      if (clamped > 0 && roomSpaceMuted) setRoomSpaceMuted(false);
+      if (clamped === 0) setRoomSpaceMuted(true);
+    },
+    [spaceAudioBlockedBy, roomSpaceMuted, addToast]
+  );
+
+  const handleSyncSpacePosition = useCallback(
+    async (seconds: number, duration?: number) => {
+      const curRoom = activeRoomRef.current;
+      if (!currentRoomCode || !curRoom?.sharedSpace) return;
+      const safeSec = Math.max(0, Math.round(seconds * 10) / 10);
+      const safeDur =
+        typeof duration === 'number' && Number.isFinite(duration) && duration > 0
+          ? Math.round(duration * 10) / 10
+          : curRoom.sharedSpace.durationSeconds;
+      const now = Date.now();
+      if (!auth.currentUser && isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
+        setActiveRoom(prev =>
+          prev && prev.sharedSpace
+            ? {
+                ...prev,
+                sharedSpace: {
+                  ...prev.sharedSpace,
+                  startedAt: now,
+                  anchorSeconds: safeSec,
+                  ...(safeDur ? { durationSeconds: safeDur } : {}),
+                  updatedAt: now,
+                },
+                updatedAt: now,
+              }
+            : prev
+        );
+        addToast('Room synced to your current Space timestamp!');
+        return;
+      }
+      await syncRoomSpacePosition(currentRoomCode, curRoom.sharedSpace, safeSec, safeDur);
+      addToast('Synced everyone in the room to your timestamp!');
+    },
+    [currentRoomCode, isLocalPreviewBypass, addToast]
+  );
 
   const handleRenameTask = (id: string, newTitle: string) => {
     const next = tasks.map(item =>
@@ -2523,10 +3192,21 @@ export const App: React.FC = () => {
   }
 
   return (
-    <>
-      {/* Background Canvas, Video, or YouTube Embed */}
+    <DopamineProvider
+      stats={dopamineStats}
+      onUpdateStats={handleUpdateDopamineStats}
+      masterVolume={settings.sounds.master}
+      animationsDisabled={settings.appearance.animation === 'off'}
+      controllerRef={dopamineControllerRef}
+    >
+      {/* Personal Background Canvas, Video, or YouTube Embed (Always independent of Room Spaces) */}
       <Background
         settings={settings}
+        activeRoomSpace={activeRoom?.sharedSpace}
+        inRoom={Boolean(currentRoomCode && activeRoom && !activeRoom.closed)}
+        spaceMuted={roomSpaceMuted}
+        spaceVolume={roomSpaceVolume}
+        onSpacePlaybackSample={setSpacePlaybackSample}
         onUpdateModeBg={(m: ModeKey, newBg: any) => {
           const cur = settingsRef.current;
           const next = {
@@ -2548,7 +3228,12 @@ export const App: React.FC = () => {
         playing={!!settings.music?.playing}
         volume={settings.music?.volume ?? 70}
         muted={musicMuted}
+        loopTrack={
+          musicQueue.repeatOne ||
+          !resolveNextQueuedTrack(musicQueue, settings.music?.youtubeId || '')
+        }
         onTelemetry={setMusicTelemetry}
+        onEnded={() => handleAdvanceMusicQueue(false)}
         onTitleResolved={resolvedTitle => {
           const cur = settingsRef.current;
           if (
@@ -2586,60 +3271,37 @@ export const App: React.FC = () => {
         onOpenTasks={() => {
           setTasksOpen(prev => !prev);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         onOpenSounds={() => {
           setSoundsOpen(prev => !prev);
           setTasksOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         onOpenNotes={() => {
-          setNotesOpen(prev => !prev);
           setTasksOpen(false);
           setSoundsOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
+          handleOpenOrRestoreToolWindow('notes');
         }}
         onOpenMusic={() => {
           setMusicOpen(prev => !prev);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         onOpenSettings={() => {
           setRequestedSettingsSection(null);
           setSettingsOpen(true);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         onOpenThemes={() => {
           setRequestedSettingsSection('themes');
           setSettingsOpen(true);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         tasksOpen={tasksOpen}
         soundsOpen={soundsOpen}
@@ -2655,11 +3317,7 @@ export const App: React.FC = () => {
           setSettingsOpen(true);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         zenMode={zenMode}
         onToggleZen={handleToggleZen}
@@ -2672,51 +3330,78 @@ export const App: React.FC = () => {
         roomUnreadCount={roomUnreadCount}
         activeRoom={activeRoom}
         roomMembers={roomMembers}
-        sprintCountdownSec={sprintCountdownSec}
         onOpenRooms={() => {
           setRoomsOpen(prev => !prev);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
           setSettingsOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
-        }}
-        studyBotOpen={studyBotOpen}
-        onOpenStudyBot={() => {
-          setStudyBotOpen(prev => !prev);
-          setTasksOpen(false);
-          setSoundsOpen(false);
-          setNotesOpen(false);
-          setMusicOpen(false);
-          setSettingsOpen(false);
-          setCalculatorOpen(false);
-          setTodoOpen(false);
         }}
         calculatorOpen={calculatorOpen}
         onOpenCalculator={() => {
-          setCalculatorOpen(prev => !prev);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
           setSettingsOpen(false);
-          setStudyBotOpen(false);
-          setTodoOpen(false);
+          handleOpenOrRestoreToolWindow('calculator');
         }}
         todoOpen={todoOpen}
         onOpenTodo={() => {
-          setTodoOpen(prev => !prev);
           setTasksOpen(false);
           setSoundsOpen(false);
-          setNotesOpen(false);
           setMusicOpen(false);
           setSettingsOpen(false);
-          setStudyBotOpen(false);
-          setCalculatorOpen(false);
+          handleOpenOrRestoreToolWindow('todo');
         }}
+        weatherOpen={weatherOpen}
+        onOpenWeather={() => {
+          setTasksOpen(false);
+          setSoundsOpen(false);
+          setMusicOpen(false);
+          setSettingsOpen(false);
+          handleOpenOrRestoreToolWindow('weather');
+        }}
+        studyTubeOpen={desktopWindows.windows.studyTube.isOpen && !desktopWindows.windows.studyTube.isMinimized}
+        onOpenStudyTube={() => {
+          setTasksOpen(false);
+          setSoundsOpen(false);
+          setMusicOpen(false);
+          setRoomsOpen(false);
+          setSettingsOpen(false);
+          handleOpenOrRestoreToolWindow('studyTube');
+        }}
+        pdfStudioOpen={desktopWindows.windows.pdfStudio.isOpen && !desktopWindows.windows.pdfStudio.isMinimized}
+        onOpenPdfStudio={() => {
+          setTasksOpen(false);
+          setSoundsOpen(false);
+          setMusicOpen(false);
+          setRoomsOpen(false);
+          setSettingsOpen(false);
+          handleOpenOrRestoreToolWindow('pdfStudio');
+        }}
+        weatherSummary={weatherSummary}
+        desktopWindows={desktopWindows}
+        focusedToolWindow={focusedToolWindow}
+        onDockWindowClick={handleDockWindowClick}
+        roomChatOpen={roomChatOpen && !!currentRoomCode && !!activeRoom}
+        onOpenRoomChat={handleToggleRoomChatWindow}
+        seasonLevel={seasonLevel}
+        activeRoomSpace={activeRoom?.sharedSpace}
+        onSelectSpace={handleSelectRoomSpace}
+        spaceMuted={roomSpaceMuted}
+        spaceVolume={roomSpaceVolume}
+        spaceAudioBlockedBy={spaceAudioBlockedBy}
+        onPauseBlockingAudio={handlePauseBlockingAudio}
+        spacePlaybackSample={spacePlaybackSample}
+        onSyncSpacePosition={handleSyncSpacePosition}
+        onToggleSpaceMuted={handleToggleSpaceMuted}
+        onChangeSpaceVolume={handleChangeSpaceVolume}
+        onToast={addToast}
+        isHost={Boolean(
+          activeRoom &&
+            ((auth.currentUser && activeRoom.hostId === auth.currentUser.uid) ||
+              (isLocalPreviewBypass && currentRoomCode === 'PEAK99' && activeRoom.hostId === 'local-preview-you'))
+        )}
       />
 
       {/* Tasks Popover */}
@@ -2738,43 +3423,212 @@ export const App: React.FC = () => {
         onUpdateSettings={handleUpdateSettings}
       />
 
-      {/* Notes Popover */}
-      <NotesPopover
-        open={notesOpen}
-        onClose={() => setNotesOpen(false)}
-        language={lang}
-        notes={notes}
-        onUpdateNotes={handleUpdateNotes}
-        onConfirm={askConfirm}
-      />
+      {/* Multi-Window Desktop Manager: Snap Preview Overlay (Desktop Only) */}
+      {!viewport.isMobile && snapPreviewZone && (() => {
+        const rect = computeSnapRect(snapPreviewZone, viewport.width, viewport.height);
+        return (
+          <div
+            className={`snap-preview-overlay snap-${snapPreviewZone}`}
+            data-testid="snapPreviewOverlay"
+            data-snap-zone={snapPreviewZone}
+            aria-hidden="true"
+            style={{
+              left: `${rect.x}px`,
+              top: `${rect.y}px`,
+              width: `${rect.width}px`,
+              height: `${rect.height}px`,
+            }}
+          />
+        );
+      })()}
 
-      {/* Calculator Popover (Accessed from Tools) */}
-      <CalculatorPopover
-        open={calculatorOpen}
-        onClose={() => setCalculatorOpen(false)}
-        language={lang}
-        onAppendToNotes={handleAppendCalcToNotes}
-        onToast={addToast}
-      />
+      {/* Mobile Top Tab-Switcher Pill Bar (< 768px, only shown when 2+ tool windows are open) */}
+      {viewport.isMobile &&
+        focusedToolWindow !== null &&
+        (() => {
+          const mobileOpenWindows = getOpenWindows(desktopWindows).filter(
+            w => w.id !== 'roomChat' || (!!currentRoomCode && !!activeRoom)
+          );
+          if (mobileOpenWindows.length <= 1) return null;
+          return (
+            <div
+              className="mobile-window-switcher"
+              data-testid="mobileWindowSwitcher"
+              role="tablist"
+              aria-label="Open tools switcher"
+            >
+              {mobileOpenWindows.map(win => {
+                const meta = TOOL_WINDOW_META[win.id];
+                const label = t(meta.titleKey, lang) || meta.fallbackTitle;
+                const isActive = focusedToolWindow === win.id && !win.isMinimized;
+                return (
+                  <button
+                    key={win.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    data-testid={`mobileTab-${win.id}`}
+                    className={`mobile-win-pill ${isActive ? 'is-active' : ''} ${
+                      win.isMinimized ? 'is-minimized' : ''
+                    }`}
+                    onClick={() => handleOpenOrRestoreToolWindow(win.id)}
+                  >
+                    <Icon name={meta.iconName} />
+                    <span>{label}</span>
+                    {win.isMinimized && <span className="mobile-win-min-dot" aria-hidden="true" />}
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })()}
 
-      {/* Aesthetic Todo List Popover (Beta, Accessed from Tools) */}
-      <TodoPopover
-        open={todoOpen}
-        onClose={() => setTodoOpen(false)}
-        todos={todos}
-        onUpdateTodos={handleUpdateTodos}
-        tasks={tasks}
-        onSendToFocusQueue={handleSendTodoToFocusQueue}
-        onRemoveFromFocusQueue={handleRemoveTodoFromFocusQueue}
-        onFocusNow={handleFocusTodoNow}
-        godMode={!!settings.quotes.godMode}
-        todoPrefs={todoPrefs}
-        onUpdateTodoPrefs={handleUpdateTodoPrefs}
-        onTestReminder={handleTestTodoReminder}
-        language={lang}
-        onToast={addToast}
-        onConfirm={askConfirm}
-      />
+      {/* Multi-Window Tools (Notes, Calculator, Todo List, Weather, Study Bot, Room Chat) */}
+      <AnimatePresence>
+        {ALL_TOOL_WINDOW_IDS.map(winId => {
+          if (winId === 'roomChat' && (!currentRoomCode || !activeRoom)) return null;
+          const winState = desktopWindows.windows[winId];
+          if (!winState.isOpen || winState.isMinimized) return null;
+          const meta = TOOL_WINDOW_META[winId];
+          const zIndex = WINDOW_Z_BASE + Math.max(0, desktopWindows.zOrder.indexOf(winId));
+          const isFocused = focusedToolWindow === winId;
+          const isMobileActive = viewport.isMobile && isFocused && !winState.isMinimized;
+
+          const title = t(meta.titleKey, lang) || meta.fallbackTitle;
+          const badge =
+            winId === 'todo'
+              ? t('betaLabel', lang)
+              : winId === 'roomChat' && activeRoom
+              ? activeRoom.code
+              : undefined;
+
+          return (
+            <WindowFrame
+              key={winId}
+              windowState={winState}
+              title={title}
+              iconName={meta.iconName}
+              badge={badge}
+              minWidth={meta.minWidth}
+              minHeight={meta.minHeight}
+              zIndex={zIndex}
+              isFocused={isFocused}
+              isMobile={viewport.isMobile}
+              isMobileActive={isMobileActive}
+              viewportW={viewport.width}
+              animationsDisabled={settings.appearance.animation === 'off'}
+              onFocus={handleFocusWindow}
+              onMinimize={handleMinimizeWindow}
+              onToggleMaximize={handleToggleMaximizeWindow}
+              onClose={handleCloseWindow}
+              onSnapPreviewChange={setSnapPreviewZone}
+              onDragStopCommit={handleDragStopCommit}
+              onResizeStopCommit={handleResizeStopCommit}
+            >
+              {winId === 'notes' && (
+                <NotesPopover
+                  open={winState.isOpen && !winState.isMinimized}
+                  onClose={() => handleCloseWindow('notes')}
+                  language={lang}
+                  notes={notes}
+                  onUpdateNotes={handleUpdateNotes}
+                  onConfirm={askConfirm}
+                />
+              )}
+              {winId === 'calculator' && (
+                <CalculatorPopover
+                  open={winState.isOpen}
+                  isFocused={isFocused && !winState.isMinimized}
+                  onClose={() => handleCloseWindow('calculator')}
+                  language={lang}
+                  onAppendToNotes={handleAppendCalcToNotes}
+                  onToast={addToast}
+                />
+              )}
+              {winId === 'todo' && (
+                <TodoPopover
+                  open={winState.isOpen}
+                  isFocused={isFocused && !winState.isMinimized}
+                  onClose={() => handleCloseWindow('todo')}
+                  todos={todos}
+                  onUpdateTodos={handleUpdateTodos}
+                  tasks={tasks}
+                  onSendToFocusQueue={handleSendTodoToFocusQueue}
+                  onRemoveFromFocusQueue={handleRemoveTodoFromFocusQueue}
+                  onFocusNow={handleFocusTodoNow}
+                  godMode={!!settings.quotes.godMode}
+                  todoPrefs={todoPrefs}
+                  onUpdateTodoPrefs={handleUpdateTodoPrefs}
+                  onTestReminder={handleTestTodoReminder}
+                  language={lang}
+                  onToast={addToast}
+                  onConfirm={askConfirm}
+                />
+              )}
+              {winId === 'weather' && (
+                <WeatherWidget
+                  open={winState.isOpen}
+                  isFocused={isFocused && !winState.isMinimized}
+                  isWide={!viewport.isMobile && (winState.isMaximized || winState.bounds.width >= 660)}
+                  onClose={() => handleCloseWindow('weather')}
+                  onToast={addToast}
+                  onWeatherSummaryChange={setWeatherSummary}
+                />
+              )}
+              {winId === 'studyTube' && (
+                <StudyTubePopover
+                  open={winState.isOpen && !winState.isMinimized}
+                  isFocused={isFocused && !winState.isMinimized}
+                  onClose={() => handleCloseWindow('studyTube')}
+                  language={lang}
+                  onToast={addToast}
+                  onAppendToNotes={handleAppendCalcToNotes}
+                />
+              )}
+              {winId === 'pdfStudio' && (
+                <PdfStudioPopover
+                  open={winState.isOpen && !winState.isMinimized}
+                  isFocused={isFocused && !winState.isMinimized}
+                  onClose={() => handleCloseWindow('pdfStudio')}
+                  language={lang}
+                  onToast={addToast}
+                  onAppendToNotes={handleAppendCalcToNotes}
+                />
+              )}
+              {winId === 'roomChat' && (
+                <RoomChatPopover
+                  open={winState.isOpen && !winState.isMinimized}
+                  isFocused={isFocused && !winState.isMinimized}
+                  room={activeRoom}
+                  members={roomMembers}
+                  messages={roomMessages}
+                  userLevel={seasonLevel.level}
+                  chatMuted={roomChatMuted}
+                  onToggleChatMuted={handleToggleRoomChatMuted}
+                  breakOnlyAlerts={roomBreakOnlyChat}
+                  onToggleBreakOnlyAlerts={() => setRoomBreakOnlyChat(prev => !prev)}
+                  onMarkChatRead={handleMarkRoomChatRead}
+                  onOpenFullRooms={() => setRoomsOpen(true)}
+                  onToast={addToast}
+                  onSendLocalDemoMessage={(text, type) => {
+                    setRoomMessages(prev => [
+                      ...prev,
+                      {
+                        id: uid('demo-msg'),
+                        senderId: 'local-preview-you',
+                        senderName: settingsRef.current.name?.trim() || 'You',
+                        text,
+                        type,
+                        createdAt: Date.now(),
+                      },
+                    ]);
+                  }}
+                />
+              )}
+            </WindowFrame>
+          );
+        })}
+      </AnimatePresence>
 
       {/* Floating Do-Now Reminder Notification Card */}
       {activeReminderAlert && (
@@ -2850,6 +3704,9 @@ export const App: React.FC = () => {
         onToggleMute={handleToggleMusicMute}
         onVolumeChange={handleMusicVolumeChange}
         onSeek={handleSeekMusic}
+        musicQueue={musicQueue}
+        onUpdateMusicQueue={handleUpdateMusicQueue}
+        onSkipNext={() => handleAdvanceMusicQueue(true)}
       />
 
       {/* Settings Modal */}
@@ -2891,6 +3748,7 @@ export const App: React.FC = () => {
           setActiveRoom(null);
           setRoomMembers([]);
           setRoomMessages([]);
+          setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
         }}
         activeRoom={activeRoom}
         roomMembers={roomMembers}
@@ -2920,6 +3778,17 @@ export const App: React.FC = () => {
         }}
         onForceSync={handleForceSync}
         onRequestQuitHardcore={handleRequestQuitHardcore}
+        roomChatWindowOpen={roomChatOpen}
+        onPopoutRoomChat={handlePopoutRoomChat}
+        userLevel={seasonLevel.level}
+        profileSnapshot={profileSnapshot}
+        followRoomSpace={followRoomSpace}
+        onToggleFollowRoomSpace={() => setFollowRoomSpace(prev => !prev)}
+        spaceMuted={roomSpaceMuted}
+        spaceVolume={roomSpaceVolume}
+        onToggleSpaceMuted={handleToggleSpaceMuted}
+        onChangeSpaceVolume={handleChangeSpaceVolume}
+        onSelectRoomSpace={handleSelectRoomSpace}
       />
 
       {/* Study Room Modal (Opened directly from dock Rooms button / Stage pill / G) */}
@@ -2970,7 +3839,15 @@ export const App: React.FC = () => {
           setActiveRoom(null);
           setRoomMembers([]);
           setRoomMessages([]);
+          setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
         }}
+        roomChatWindowOpen={roomChatOpen}
+        onPopoutChatWindow={handlePopoutRoomChat}
+        userLevel={seasonLevel.level}
+        profileSnapshot={profileSnapshot}
+        onUpdateSettingsName={name =>
+          handleUpdateSettings({ ...settingsRef.current, name }, 'name')
+        }
       />
 
       {/* Floating Room Reaction / Nudge Pop */}
@@ -3032,17 +3909,6 @@ export const App: React.FC = () => {
         onCancel={handleCancelFlow}
       />
 
-      {/* Study Bot Popover (Gemini AI Tutor) */}
-      <StudyBotPopover
-        isOpen={studyBotOpen}
-        onClose={() => setStudyBotOpen(false)}
-        activeTask={activeTask}
-        timerState={timerState}
-        onAppendToNotes={handleUpdateNotes}
-        onToast={addToast}
-        language={lang}
-      />
-
       {/* First-time opening Pro Prank Modal */}
       {showProPrank && (
         <ProPrankModal
@@ -3056,6 +3922,6 @@ export const App: React.FC = () => {
         toasts={toasts}
         onRemove={id => setToasts(prev => prev.filter(item => item.id !== id))}
       />
-    </>
+    </DopamineProvider>
   );
 };

@@ -5,6 +5,7 @@ import { uid } from '../lib/utils';
 import { Store } from '../lib/store';
 import { sync } from '../lib/sync';
 import { t as translate } from '../lib/i18n';
+import { useDopamine } from './DopamineProvider';
 
 const TASK_EMOJIS = ['📋', '📚', '✍️', '💻', '🎯', '⚡', '🧪', '📝'];
 const ESTIMATE_PRESETS = [15, 25, 30, 45, 60];
@@ -28,6 +29,7 @@ export const TasksPopover: React.FC<TasksPopoverProps> = ({
   onToast,
   onConfirm,
 }) => {
+  const { celebrateTaskCheckoff } = useDopamine();
   const [composerOpen, setComposerOpen] = useState(false);
   const [newTitle, setNewTitle] = useState('');
   const [newEstimate, setNewEstimate] = useState<number>(30);
@@ -103,7 +105,10 @@ export const TasksPopover: React.FC<TasksPopoverProps> = ({
     setComposerOpen(false);
   };
 
-  const toggleDone = (id: string) => {
+  const toggleDone = (id: string, e?: React.MouseEvent<HTMLElement>) => {
+    const existing = tasks.find(t => t.id === id);
+    const becomingDone = existing ? !existing.done : false;
+    const rect = e?.currentTarget ? e.currentTarget.getBoundingClientRect() : null;
     const next = tasks.map(t => {
       if (t.id === id) {
         const done = !t.done;
@@ -118,6 +123,9 @@ export const TasksPopover: React.FC<TasksPopoverProps> = ({
       return t;
     });
     saveTasks(next);
+    if (becomingDone) {
+      celebrateTaskCheckoff(rect, existing?.title);
+    }
   };
 
   const toggleActive = (id: string) => {
@@ -353,7 +361,7 @@ export const TasksPopover: React.FC<TasksPopoverProps> = ({
                       type="button"
                       className="check"
                       aria-label={`${tItem.done ? 'Uncheck' : 'Complete'}: ${tItem.title}`}
-                      onClick={() => toggleDone(tItem.id)}
+                      onClick={e => toggleDone(tItem.id, e)}
                     >
                       <Icon name="check" />
                     </button>

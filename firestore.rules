@@ -18,7 +18,66 @@ service cloud.firestore {
       return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    // User accounts & synchronized cloud data
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll([
+          'userId',
+          'displayName',
+          'bio',
+          'avatarEmoji',
+          'level',
+          'highestLevel',
+          'rawFocusHours',
+          'hardcorePercent',
+          'streakDays',
+          'sessionsCount',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'userId',
+          'displayName',
+          'bio',
+          'avatarEmoji',
+          'avatarPhotoUrl',
+          'level',
+          'highestLevel',
+          'rawFocusHours',
+          'hardcorePercent',
+          'streakDays',
+          'sessionsCount',
+          'updatedAt'
+        ])
+        && data.userId == request.auth.uid
+        && data.displayName is string
+        && data.displayName.size() >= 1
+        && data.displayName.size() <= 80
+        && data.bio is string
+        && data.bio.size() <= 160
+        && data.avatarEmoji is string
+        && data.avatarEmoji.size() <= 16
+        && (!('avatarPhotoUrl' in data) || (data.avatarPhotoUrl is string && data.avatarPhotoUrl.size() <= 45000))
+        && (data.level is int || data.level is float)
+        && data.level >= 1
+        && data.level <= 190
+        && (data.highestLevel is int || data.highestLevel is float)
+        && data.highestLevel >= 1
+        && data.highestLevel <= 190
+        && (data.rawFocusHours is int || data.rawFocusHours is float)
+        && data.rawFocusHours >= 0
+        && data.rawFocusHours <= 100000
+        && (data.hardcorePercent is int || data.hardcorePercent is float)
+        && data.hardcorePercent >= 0
+        && data.hardcorePercent <= 100
+        && (data.streakDays is int || data.streakDays is float)
+        && data.streakDays >= 0
+        && data.streakDays <= 36500
+        && (data.sessionsCount is int || data.sessionsCount is float)
+        && data.sessionsCount >= 0
+        && data.sessionsCount <= 1000000
+        && (data.updatedAt is int || data.updatedAt is float)
+        && data.updatedAt > 0;
+    }
+
+    // User accounts & synchronized cloud data (Private PII isolated)
     match /users/{userId} {
       allow get, delete: if isOwner(userId) && isValidId(userId);
       allow list: if false;
@@ -29,6 +88,33 @@ service cloud.firestore {
                     && isValidId(userId)
                     && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
                     && (!('userId' in resource.data) || resource.data.userId == request.auth.uid);
+    }
+
+    // Public Season 1 Flex Card profiles (Zero private PII)
+    match /publicProfiles/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+                    && isValidId(userId)
+                    && isValidPublicProfile(request.resource.data);
+      allow update: if isOwner(userId)
+                    && isValidId(userId)
+                    && isValidPublicProfile(request.resource.data)
+                    && request.resource.data.userId == resource.data.userId
+                    && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                      'displayName',
+                      'bio',
+                      'avatarEmoji',
+                      'avatarPhotoUrl',
+                      'level',
+                      'highestLevel',
+                      'rawFocusHours',
+                      'hardcorePercent',
+                      'streakDays',
+                      'sessionsCount',
+                      'updatedAt'
+                    ]);
+      allow delete: if isOwner(userId) && isValidId(userId);
     }
 
     // Study Rooms for collaborative group focus
@@ -85,6 +171,7 @@ service cloud.firestore {
                       && request.resource.data.userId == request.auth.uid
                       && request.resource.data.displayName is string
                       && request.resource.data.displayName.size() <= 80
+                      && (!('avatarPhotoUrl' in request.resource.data) || (request.resource.data.avatarPhotoUrl is string && request.resource.data.avatarPhotoUrl.size() <= 45000))
                       && isNotKicked(parentRoom())
                       && (
                         !('locked' in parentRoom())
@@ -99,6 +186,7 @@ service cloud.firestore {
         allow update: if isSignedIn()
                       && isValidId(roomCode)
                       && isValidId(memberId)
+                      && (!('avatarPhotoUrl' in request.resource.data) || (request.resource.data.avatarPhotoUrl is string && request.resource.data.avatarPhotoUrl.size() <= 45000))
                       && (
                         (
                           memberId == request.auth.uid
