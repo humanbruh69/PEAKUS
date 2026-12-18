@@ -56,10 +56,11 @@ export interface ClockSettings {
   style: ClockStyle;
   size: number;
   color: string;
+  nowMode?: boolean;
 }
 
 export interface TimerSettings {
-  mode: 'pomodoro' | 'countdown';
+  mode: 'pomodoro' | 'countdown' | 'infinite';
   focus: number;
   short: number;
   long: number;
@@ -197,6 +198,7 @@ export interface HistoryState {
 
 export interface TimerState {
   v?: number;
+  mode?: 'pomodoro' | 'countdown' | 'infinite';
   phase: TimerPhase;
   status: TimerStatus;
   durationMs: number;
@@ -208,6 +210,7 @@ export interface TimerState {
   segStart?: number | null;
   cycle: number;
   segId?: string | null;
+  sessionId?: string;
   taskId?: string | null;
   title?: string;
   updatedAt?: number;

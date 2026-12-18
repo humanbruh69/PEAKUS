@@ -29,8 +29,20 @@ import {
   formatCompactTimer,
   computeMemberLiveCountdown,
   computeRoomAccountabilitySummary,
+  computeSyncedTimerDisplay,
 } from '../lib/roomEngine';
-import { getLevelTier } from '../lib/levelEngine';
+import {
+  formatMemberTimerText,
+  getClockFontInlineStyle,
+  isEffectiveNowMode,
+  NOW_DISPLAY_TEXT,
+} from '../lib/clockDisplay';
+import {
+  computeInfiniteElapsedMs,
+  formatCountUpClock,
+  isIndependentRoomAllowedForTimer,
+} from '../lib/infiniteEngine';
+import type { BountyTierName } from '../lib/bountyConfig';
 import {
   getTierVisualStyle,
   loadLocalProfileMeta,
@@ -38,12 +50,29 @@ import {
   sanitizeAvatarPhotoUrl,
   type PublicProfile,
 } from '../lib/profileEngine';
+import {
+  clampBountyValue,
+  computeSeedBounty,
+  formatCompactBountyNumber,
+  formatPosterBounty,
+  getBountyTier,
+  loadLocalBountyRecord,
+} from '../lib/bountyEngine';
+import { fetchMostWantedLeaderboard } from '../lib/bountySync';
 import { fetchPublicProfile, syncMyPublicProfile } from '../lib/userProfileSync';
 import { UserProfileModal } from './UserProfileModal';
-import { TimerState, Task } from '../types';
+import { TimerState, Task, type ClockStyle } from '../types';
 import { fmtDur } from '../lib/utils';
 import { auth } from '../lib/firebase';
-import { LevelBadge } from './LevelBadge';
+import { BountyTierBadge } from './BountyTierBadge';
+
+function bountyTierToRingKey(tier: BountyTierName): 'spark' | 'ember' | 'warlord' | 'mythic' | 'legend' {
+  if (tier === 'Pirate King') return 'legend';
+  if (tier === 'Yonko') return 'mythic';
+  if (tier === 'Warlord') return 'warlord';
+  if (tier === 'Supernova') return 'ember';
+  return 'spark';
+}
 
 export interface StudyRoomPanelProps {
   timerState: TimerState;
@@ -78,6 +107,13 @@ export interface StudyRoomPanelProps {
   userLevel?: number;
   profileSnapshot?: RoomMemberProfileSnapshot;
   onUpdateSettingsName?: (name: string) => void;
+  isInfiniteMode?: boolean;
+  nowMode?: boolean;
+  clockStyle?: ClockStyle;
+  onToggleRoomNowMode?: () => void;
+  onFinishInfiniteTimer?: () => void;
+  onToggleSyncedRoomTimer?: () => void;
+  roomJoinedAt?: number | null;
 }
 
 interface StudyRoomModalProps extends Omit<StudyRoomPanelProps, 'embedded' | 'onClose'> {
@@ -125,9 +161,16 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   userLevel = 1,
   profileSnapshot,
   onUpdateSettingsName,
+  isInfiniteMode = false,
+  nowMode = false,
+  clockStyle = 'bold',
+  onToggleRoomNowMode,
+  onFinishInfiniteTimer,
+  onToggleSyncedRoomTimer,
+  roomJoinedAt = null,
 }) => {
   // Lobby state
-  const [lobbyTab, setLobbyTab] = useState<'join' | 'create'>(
+  const [lobbyTab, setLobbyTab] = useState<'join' | 'create' | 'wanted'>(
     initialJoinCode ? 'join' : 'join'
   );
   const [joinCodeInput, setJoinCodeInput] = useState(
@@ -135,11 +178,28 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   );
   const [newRoomName, setNewRoomName] = useState('');
   const [newRoomCode, setNewRoomCode] = useState(() => generateRoomCode());
+  const [chosenRoomTimerKind, setChosenRoomTimerKind] = useState<'standard' | 'infinite'>(() =>
+    isInfiniteMode || timerState.mode === 'infinite' ? 'infinite' : 'standard'
+  );
   const [newTimerMode, setNewTimerMode] = useState<'synced' | 'independent'>('synced');
   const [newSharedGoalTitle, setNewSharedGoalTitle] = useState('');
   const [newSharedGoalHours, setNewSharedGoalHours] = useState<number>(4);
   const [newMaxMembers, setNewMaxMembers] = useState<number>(12);
   const [isSubmitting, setIsSubmitting] = useState(false);
+
+  const createIsInfinite = chosenRoomTimerKind === 'infinite' || isInfiniteMode || timerState.mode === 'infinite';
+  const canCreateIndependent = isIndependentRoomAllowedForTimer(
+    isInfiniteMode ? 'infinite' : undefined,
+    chosenRoomTimerKind
+  );
+  const effectiveNewTimerMode: 'synced' | 'independent' = canCreateIndependent ? newTimerMode : 'synced';
+
+  useEffect(() => {
+    if (isInfiniteMode || timerState.mode === 'infinite') {
+      setChosenRoomTimerKind('infinite');
+      setNewTimerMode('synced');
+    }
+  }, [isInfiniteMode, timerState.mode]);
 
   // Sync incoming invite code into join form
   useEffect(() => {
@@ -150,7 +210,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   }, [initialJoinCode]);
 
   // Active room state
-  const [activeTab, setActiveTab] = useState<'members' | 'chat'>('members');
+  const [activeTab, setActiveTab] = useState<'members' | 'chat' | 'wanted'>('members');
   const [localRoom, setLocalRoom] = useState<StudyRoom | null>(null);
   const [localMembers, setLocalMembers] = useState<RoomMember[]>([]);
   const [localMessages, setLocalMessages] = useState<RoomMessage[]>([]);
@@ -170,6 +230,9 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
     profile: PublicProfile;
   } | null>(null);
   const [savingFlexProfile, setSavingFlexProfile] = useState(false);
+  const [mostWantedList, setMostWantedList] = useState<PublicProfile[]>([]);
+  const [mostWantedLoading, setMostWantedLoading] = useState(false);
+  const [mostWantedError, setMostWantedError] = useState<string | null>(null);
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
 
@@ -216,9 +279,11 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   }, [managedExternally, currentRoomCode, onToast, onLeftRoom]);
 
   // Sync tab selection to App for unread tracking
-  const selectTab = (tab: 'members' | 'chat') => {
+  const selectTab = (tab: 'members' | 'chat' | 'wanted') => {
     setActiveTab(tab);
-    onActiveTabChange?.(tab);
+    if (tab === 'members' || tab === 'chat') {
+      onActiveTabChange?.(tab);
+    }
     if (tab === 'chat') {
       onMarkChatRead?.();
     }
@@ -242,6 +307,13 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
 
   const isHost = !!room && room.hostId === currentUid;
   const isMutedInRoom = !!(currentUid && room?.mutedUserIds?.includes(currentUid));
+  const effectiveNow = isEffectiveNowMode(nowMode, room?.nowMode);
+  const clockFontStyle = useMemo(() => getClockFontInlineStyle(clockStyle), [clockStyle]);
+  const isRoomInfinite = room?.timer?.mode === 'infinite';
+  const syncedRoomClock = useMemo(
+    () => (room?.timerMode === 'synced' ? computeSyncedTimerDisplay(room.timer, nowTick) : null),
+    [room?.timerMode, room?.timer, nowTick]
+  );
 
   const displayedMembers = useMemo(() => {
     return leaderboardSort ? sortMembersLeaderboard(members) : members;
@@ -256,11 +328,31 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
   const buildMemberFallbackProfile = (m: RoomMember): PublicProfile => {
     const isSelf = m.userId === currentUid;
     const localMeta = isSelf ? loadLocalProfileMeta() : null;
+    const localBounty = isSelf ? loadLocalBountyRecord() : null;
     const lvl = m.level ?? (isSelf ? userLevel : 1);
     const highest = Math.max(
       lvl,
       m.highestLevel ?? (isSelf ? profileSnapshot?.highestLevel ?? localMeta?.highestLevel ?? lvl : lvl)
     );
+    const hours =
+      typeof m.totalFocusHours === 'number'
+        ? m.totalFocusHours
+        : isSelf && typeof profileSnapshot?.totalFocusHours === 'number'
+        ? profileSnapshot.totalFocusHours
+        : Math.round(((m.todayFocusMs || 0) / 3600000) * 10) / 10;
+    const seedBounty = computeSeedBounty(lvl, hours);
+    const bounty = clampBountyValue(
+      m.bounty ?? (isSelf ? profileSnapshot?.bounty ?? localBounty?.bounty : undefined) ?? seedBounty,
+      seedBounty
+    );
+    const peakBounty = Math.max(
+      bounty,
+      clampBountyValue(
+        m.peakBounty ?? (isSelf ? profileSnapshot?.peakBounty ?? localBounty?.peakBounty : undefined) ?? bounty,
+        bounty
+      )
+    );
+    const bountyTier = m.bountyTier ?? getBountyTier(bounty, hours);
     return {
       userId: m.userId,
       displayName: m.displayName,
@@ -271,12 +363,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
       ),
       level: lvl,
       highestLevel: highest,
-      rawFocusHours:
-        typeof m.totalFocusHours === 'number'
-          ? m.totalFocusHours
-          : isSelf && typeof profileSnapshot?.totalFocusHours === 'number'
-          ? profileSnapshot.totalFocusHours
-          : Math.round(((m.todayFocusMs || 0) / 3600000) * 10) / 10,
+      rawFocusHours: hours,
       hardcorePercent:
         typeof m.hardcorePercent === 'number'
           ? m.hardcorePercent
@@ -292,9 +379,63 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
           ? profileSnapshot.streakDays
           : 0,
       sessionsCount: 0,
+      bounty,
+      peakBounty,
+      bountyTier,
+      streakFreezeWeek: isSelf ? localBounty?.streakFreezeWeek ?? null : null,
       updatedAt: m.lastActive || Date.now(),
     };
   };
+
+  const loadMostWanted = async () => {
+    setMostWantedLoading(true);
+    setMostWantedError(null);
+    try {
+      if (auth.currentUser) {
+        const list = await fetchMostWantedLeaderboard(50);
+        setMostWantedList(list);
+      } else {
+        // Offline/local preview fallback from current room members & local profile
+        const localEntries = members.map(buildMemberFallbackProfile);
+        if (localEntries.length === 0) {
+          const localBounty = loadLocalBountyRecord();
+          const localMeta = loadLocalProfileMeta();
+          const hours = profileSnapshot?.totalFocusHours ?? 0;
+          const seed = computeSeedBounty(userLevel, hours);
+          const b = localBounty?.bounty ?? profileSnapshot?.bounty ?? seed;
+          localEntries.push({
+            userId: 'local-preview-you',
+            displayName: 'You',
+            bio: localMeta.bio,
+            avatarEmoji: localMeta.avatarEmoji || '☠️',
+            avatarPhotoUrl: localMeta.avatarPhotoUrl,
+            level: userLevel,
+            highestLevel: Math.max(userLevel, localMeta.highestLevel),
+            rawFocusHours: hours,
+            hardcorePercent: profileSnapshot?.hardcorePercent ?? 0,
+            streakDays: profileSnapshot?.streakDays ?? 0,
+            sessionsCount: 0,
+            bounty: b,
+            peakBounty: Math.max(b, localBounty?.peakBounty ?? b),
+            bountyTier: getBountyTier(b, hours),
+            updatedAt: Date.now(),
+          });
+        }
+        setMostWantedList(localEntries.sort((a, b) => (b.bounty || 0) - (a.bounty || 0)).slice(0, 50));
+      }
+    } catch (err: any) {
+      setMostWantedError(err?.message || 'Unable to load Most Wanted leaderboard.');
+    } finally {
+      setMostWantedLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    const isWantedOpen = (!room && lobbyTab === 'wanted') || (!!room && activeTab === 'wanted');
+    if (isWantedOpen) {
+      void loadMostWanted();
+    }
+  }, [room?.code, lobbyTab, activeTab, members.length]);
 
   const handleOpenMemberProfile = async (m: RoomMember) => {
     const fallback = buildMemberFallbackProfile(m);
@@ -392,14 +533,24 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
               highestLevel: nextMeta.highestLevel,
             },
             {
+              mode: timerState.mode || (isInfiniteMode ? 'infinite' : 'pomodoro'),
               phase: timerState.phase,
               remainingMs: snapRemaining,
               targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+              elapsedMs:
+                timerState.mode === 'infinite'
+                  ? computeInfiniteElapsedMs(timerState, Date.now())
+                  : 0,
+              runStart:
+                timerState.mode === 'infinite' && timerState.status === 'running'
+                  ? timerState.runStart ?? null
+                  : null,
+              nowMode,
             }
           ).catch(() => {});
         }
       }
-      onToast('Flex Card updated!');
+      onToast('Wanted Poster updated!');
     } finally {
       setSavingFlexProfile(false);
     }
@@ -419,7 +570,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
           : 0;
       const { room: created } = await createStudyRoom(
         newRoomName,
-        newTimerMode,
+        effectiveNewTimerMode,
         timerState,
         newRoomCode,
         todayFocusMs,
@@ -428,7 +579,9 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
           sharedGoalTitle: newSharedGoalTitle.trim(),
           sharedGoalTargetMs: goalTargetMs,
           maxMembers: newMaxMembers,
-          hardcoreMode: isHardcoreMode,
+          hardcoreMode: createIsInfinite ? false : isHardcoreMode,
+          isInfiniteMode: createIsInfinite,
+          nowMode,
           level: userLevel,
           profile: profileSnapshot,
         }
@@ -470,13 +623,23 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
         currentStatus,
         taskTitle,
         todayFocusMs,
-        isHardcoreMode,
+        isInfiniteMode ? false : isHardcoreMode,
         userLevel,
         profileSnapshot,
         {
+          mode: timerState.mode || (isInfiniteMode ? 'infinite' : 'pomodoro'),
           phase: timerState.phase,
           remainingMs: snapRemaining,
           targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+          elapsedMs:
+            timerState.mode === 'infinite'
+              ? computeInfiniteElapsedMs(timerState, Date.now())
+              : 0,
+          runStart:
+            timerState.mode === 'infinite' && timerState.status === 'running'
+              ? timerState.runStart ?? null
+              : null,
+          nowMode,
         }
       );
       onJoinedRoom(joined.code);
@@ -605,9 +768,19 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
         userLevel,
         profileSnapshot,
         {
+          mode: timerState.mode || (isInfiniteMode ? 'infinite' : 'pomodoro'),
           phase: timerState.phase,
           remainingMs: snapRemaining,
           targetEndAt: timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+          elapsedMs:
+            timerState.mode === 'infinite'
+              ? computeInfiniteElapsedMs(timerState, Date.now())
+              : 0,
+          runStart:
+            timerState.mode === 'infinite' && timerState.status === 'running'
+              ? timerState.runStart ?? null
+              : null,
+          nowMode,
         }
       );
     }
@@ -675,6 +848,11 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   LIVE
                 </span>
               )}
+              {room?.nowMode && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-500/25 text-indigo-200 border border-indigo-400/35 shrink-0">
+                  NOW MODE
+                </span>
+              )}
               {room?.locked && (
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30 shrink-0">
                   <Icon name="lock" className="w-3 h-3" />
@@ -685,7 +863,11 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             <p className="text-[11px] sm:text-xs text-white/50 truncate">
               {room
                 ? `${members.length}/${room.maxMembers || 12} focusing • ${
-                    room.timerMode === 'synced' ? 'Synced Clock' : 'Independent Pace'
+                    isRoomInfinite
+                      ? 'Infinite · Host Synced'
+                      : room.timerMode === 'synced'
+                      ? 'Synced Clock'
+                      : 'Independent Pace'
                   }`
                 : 'Study together with drift-free synced timers, spaces & live chat.'}
             </p>
@@ -781,9 +963,132 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             >
               Create New Room
             </button>
+            <button
+              type="button"
+              data-testid="lobbyTabMostWanted"
+              onClick={() => setLobbyTab('wanted')}
+              className={`flex-1 py-2 text-xs font-semibold rounded-lg transition-all ${
+                lobbyTab === 'wanted'
+                  ? 'bg-amber-600 text-white shadow-lg'
+                  : 'text-amber-200/75 hover:text-white'
+              }`}
+            >
+              🏴‍☠️ Most Wanted
+            </button>
           </div>
 
-          {lobbyTab === 'join' ? (
+          {lobbyTab === 'wanted' ? (
+            <div className="flex flex-col gap-3" data-testid="mostWantedPanel">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-200 m-0">
+                    🏴‍☠️ Most Wanted Pirates (Top 50)
+                  </h3>
+                  <p className="text-[11px] text-white/55 m-0">
+                    Ranked by live Focus Berry bounty. Tap any pirate to inspect their Wanted Poster.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadMostWanted()}
+                  disabled={mostWantedLoading}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white/10 hover:bg-white/20 text-white disabled:opacity-50"
+                >
+                  {mostWantedLoading ? 'Refreshing...' : 'Refresh'}
+                </button>
+              </div>
+
+              {!auth.currentUser && (
+                <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200">
+                  Sign in with a Cloud account to view the global Top 50 Most Wanted leaderboard across all Peakus pirates.
+                </div>
+              )}
+
+              {mostWantedError && (
+                <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
+                  {mostWantedError}
+                </div>
+              )}
+
+              {mostWantedLoading ? (
+                <div className="py-8 text-center text-xs text-white/50">
+                  Loading Marine Bounty Board...
+                </div>
+              ) : mostWantedList.length === 0 ? (
+                <div className="py-8 text-center text-xs text-white/50">
+                  No pirates posted yet. Complete a focus session to claim your first bounty!
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2 max-h-[360px] overflow-y-auto pr-1">
+                  {mostWantedList.map((pirate, idx) => {
+                    const pBounty = clampBountyValue(pirate.bounty ?? 100000);
+                    const pTier = pirate.bountyTier ?? getBountyTier(pBounty, pirate.rawFocusHours);
+                    const pPhoto = sanitizeAvatarPhotoUrl(pirate.avatarPhotoUrl);
+                    return (
+                      <button
+                        key={pirate.userId}
+                        type="button"
+                        data-testid={`mostWantedRow-${pirate.userId}`}
+                        onClick={() =>
+                          setSelectedProfileModal({
+                            member: {
+                              userId: pirate.userId,
+                              displayName: pirate.displayName,
+                              status: 'idle',
+                              todayFocusMs: 0,
+                              isHost: false,
+                              joinedAt: Date.now(),
+                              lastActive: pirate.updatedAt,
+                              bounty: pBounty,
+                              peakBounty: pirate.peakBounty ?? pBounty,
+                              bountyTier: pTier,
+                            },
+                            profile: pirate,
+                          })
+                        }
+                        className="w-full p-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between gap-3 text-left transition-colors"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-7 text-center text-xs font-extrabold text-amber-300 shrink-0 tabular-nums">
+                            {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`}
+                          </span>
+                          <div className="w-8 h-8 rounded-full bg-[#1a1b26] border border-amber-500/35 flex items-center justify-center text-xs font-bold overflow-hidden shrink-0">
+                            {pPhoto ? (
+                              <img
+                                src={pPhoto}
+                                alt={pirate.displayName}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : pirate.avatarEmoji ? (
+                              <span>{pirate.avatarEmoji}</span>
+                            ) : (
+                              pirate.displayName.slice(0, 2).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-white truncate">
+                                {pirate.displayName}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase bg-amber-500/15 text-amber-200 border border-amber-500/30">
+                                {pTier}
+                              </span>
+                            </div>
+                            <span className="text-[10.5px] text-white/50">
+                              {(pirate.rawFocusHours || 0).toFixed(1)}h focus · {pirate.streakDays || 0}d streak
+                            </span>
+                          </div>
+                        </div>
+                        <span className="text-xs font-extrabold text-amber-300 tabular-nums shrink-0">
+                          {formatPosterBounty(pBounty)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : lobbyTab === 'join' ? (
             /* JOIN FORM */
             <form onSubmit={handleJoin} className="flex flex-col gap-4">
               <div className="flex flex-col gap-2">
@@ -865,13 +1170,47 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
               </div>
 
               <div className="flex flex-col gap-2">
+                <span className="text-xs font-semibold text-white/80">Room Timer Style</span>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    data-testid="roomTimerKindStandardBtn"
+                    onClick={() => setChosenRoomTimerKind('standard')}
+                    className={`px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-all ${
+                      !createIsInfinite
+                        ? 'bg-[var(--accent)]/15 border-[var(--accent)] text-white'
+                        : 'bg-white/5 border-white/10 text-white/60 hover:text-white'
+                    }`}
+                  >
+                    Pomodoro / Countdown
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="roomTimerKindInfiniteBtn"
+                    onClick={() => {
+                      setChosenRoomTimerKind('infinite');
+                      setNewTimerMode('synced');
+                    }}
+                    className={`px-3 py-2 rounded-xl border text-left text-xs font-semibold transition-all ${
+                      createIsInfinite
+                        ? 'bg-[var(--accent)]/15 border-[var(--accent)] text-white'
+                        : 'bg-white/5 border-white/10 text-white/60 hover:text-white'
+                    }`}
+                  >
+                    ∞ Infinite (Count Up)
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-col gap-2">
                 <span className="text-xs font-semibold text-white/80">Timer Sync Mode</span>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
+                    data-testid="roomModeSyncedBtn"
                     onClick={() => setNewTimerMode('synced')}
                     className={`p-3 rounded-xl border text-left transition-all ${
-                      newTimerMode === 'synced'
+                      effectiveNewTimerMode === 'synced'
                         ? 'bg-[var(--accent)]/15 border-[var(--accent)] text-white'
                         : 'bg-white/5 border-white/10 text-white/60 hover:text-white'
                     }`}
@@ -887,9 +1226,19 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
 
                   <button
                     type="button"
-                    onClick={() => setNewTimerMode('independent')}
+                    data-testid="roomModeIndependentBtn"
+                    disabled={!canCreateIndependent}
+                    onClick={() => {
+                      if (!canCreateIndependent) {
+                        onToast('Infinite timer rooms are Host-Synced Only.', 'err');
+                        return;
+                      }
+                      setNewTimerMode('independent');
+                    }}
                     className={`p-3 rounded-xl border text-left transition-all ${
-                      newTimerMode === 'independent'
+                      !canCreateIndependent
+                        ? 'opacity-45 cursor-not-allowed bg-white/[0.03] border-white/10 text-white/40'
+                        : effectiveNewTimerMode === 'independent'
                         ? 'bg-[var(--accent)]/15 border-[var(--accent)] text-white'
                         : 'bg-white/5 border-white/10 text-white/60 hover:text-white'
                     }`}
@@ -899,10 +1248,17 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                       Independent
                     </div>
                     <div className="text-[11px] text-white/50 leading-relaxed">
-                      Study side-by-side while keeping your personal timer pace.
+                      {canCreateIndependent
+                        ? 'Study side-by-side while keeping your personal timer pace.'
+                        : 'Host-Synced Only · Disabled for Infinite Timer'}
                     </div>
                   </button>
                 </div>
+                {!canCreateIndependent && (
+                  <p className="text-[11px] text-amber-300/85">
+                    ∞ Infinite timer rooms are strictly Host-Synced Only. When the host clicks Finish, every participant logs their joined focus time.
+                  </p>
+                )}
               </div>
 
               {/* Shared Goal & Room Options */}
@@ -1035,6 +1391,19 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   </span>
                 )}
               </button>
+              <button
+                type="button"
+                onClick={() => selectTab('wanted')}
+                aria-pressed={activeTab === 'wanted'}
+                data-testid="roomTabMostWanted"
+                className={`px-3 py-1 text-xs font-semibold rounded-md transition-colors duration-100 flex items-center gap-1.5 ${
+                  activeTab === 'wanted'
+                    ? 'bg-amber-600 text-white shadow'
+                    : 'text-amber-200/75 hover:text-white'
+                }`}
+              >
+                <span>🏴‍☠️ Most Wanted</span>
+              </button>
               {onPopoutChatWindow && (
                 <button
                   type="button"
@@ -1136,6 +1505,82 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                 </div>
               )}
 
+              {/* Live Synced Room Timer Banner */}
+              {room.timerMode === 'synced' && syncedRoomClock && (
+                <div
+                  data-testid="roomSyncedTimerBanner"
+                  className="p-3.5 rounded-xl bg-white/[0.04] border border-white/12 flex items-center justify-between gap-3 flex-wrap"
+                >
+                  <div className="flex flex-col gap-0.5 min-w-0">
+                    <span className="text-[10px] font-bold uppercase tracking-wider text-white/50">
+                      {isRoomInfinite
+                        ? '∞ Host-Synced Infinite Timer'
+                        : '⏱ Host-Synced Timer'}
+                    </span>
+                    <div className="flex items-baseline gap-2.5 flex-wrap">
+                      <span
+                        data-testid="roomSyncedTimerReadout"
+                        className="text-2xl font-bold tabular-nums text-white"
+                        style={effectiveNow ? clockFontStyle : undefined}
+                      >
+                        {effectiveNow
+                          ? NOW_DISPLAY_TEXT
+                          : isRoomInfinite
+                          ? formatCountUpClock(syncedRoomClock.elapsedMs)
+                          : formatCompactTimer(syncedRoomClock.remainingMs)}
+                      </span>
+                      <span className="text-xs font-medium text-white/60 capitalize">
+                        {syncedRoomClock.status}
+                      </span>
+                    </div>
+                    {isRoomInfinite &&
+                      !isHost &&
+                      roomJoinedAt &&
+                      syncedRoomClock.startedAt &&
+                      roomJoinedAt > syncedRoomClock.startedAt && (
+                        <span className="text-[11px] text-amber-300/90">
+                          Joined mid-session — your stats will log minutes from when you joined.
+                        </span>
+                      )}
+                  </div>
+
+                  {isHost ? (
+                    <div className="flex items-center gap-2 shrink-0">
+                      {onToggleSyncedRoomTimer && (
+                        <button
+                          type="button"
+                          data-testid="btnRoomToggleSyncedTimer"
+                          onClick={onToggleSyncedRoomTimer}
+                          className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/10 hover:bg-white/20 text-white border border-white/15"
+                        >
+                          {syncedRoomClock.status === 'running'
+                            ? 'Pause'
+                            : syncedRoomClock.elapsedMs > 0 && isRoomInfinite
+                            ? 'Resume'
+                            : 'Start'}
+                        </button>
+                      )}
+                      {isRoomInfinite &&
+                        onFinishInfiniteTimer &&
+                        (syncedRoomClock.status === 'running' || syncedRoomClock.elapsedMs >= 1000) && (
+                          <button
+                            type="button"
+                            data-testid="btnRoomFinishInfinite"
+                            onClick={onFinishInfiniteTimer}
+                            className="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-500/25 hover:bg-emerald-500/35 text-emerald-200 border border-emerald-400/40"
+                          >
+                            ✓ Finish & Log All
+                          </button>
+                        )}
+                    </div>
+                  ) : (
+                    <span className="text-[11px] text-white/50 px-2.5 py-1 rounded-lg bg-white/5 border border-white/10">
+                      Controlled by Host
+                    </span>
+                  )}
+                </div>
+              )}
+
               {/* Host Controls Bar */}
               {isHost && (
                 <div className="p-3 bg-[var(--accent)]/10 border border-[var(--accent)]/30 rounded-xl flex items-center justify-between gap-2 flex-wrap text-xs">
@@ -1144,6 +1589,24 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     <span>Host Controls</span>
                   </div>
                   <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="btnHostToggleRoomNowMode"
+                      onClick={() => {
+                        if (onToggleRoomNowMode) {
+                          onToggleRoomNowMode();
+                        } else {
+                          void updateRoomSettings(room.code, { nowMode: !room.nowMode });
+                        }
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border font-semibold flex items-center gap-1 ${
+                        room.nowMode
+                          ? 'bg-indigo-500/25 border-indigo-400/50 text-indigo-100'
+                          : 'bg-white/5 border-white/15 text-white/80 hover:bg-white/10'
+                      }`}
+                    >
+                      <span>{room.nowMode ? 'Room NOW: ON' : 'Room NOW: OFF'}</span>
+                    </button>
                     {!room.sharedGoalTitle && !(room.sharedGoalTargetMs && room.sharedGoalTargetMs > 0) && (
                       <button
                         type="button"
@@ -1295,13 +1758,22 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   const isFocusing = m.status === 'focusing';
                   const isBreak = m.status === 'break';
                   const liveCountdown = computeMemberLiveCountdown(
-                    isYou && m.timerTargetEndAt === undefined
+                    isYou && m.timerTargetEndAt === undefined && m.timerRunStart === undefined
                       ? {
                           status: isFocusing ? 'focusing' : isBreak ? 'break' : 'idle',
+                          timerMode: timerState.mode || (isRoomInfinite ? 'infinite' : 'pomodoro'),
                           timerPhase: timerState.phase,
                           timerRemainingMs: timerState.remainingMs,
                           timerTargetEndAt:
                             timerState.status === 'running' ? timerState.targetEndTime ?? null : null,
+                          timerElapsedMs:
+                            timerState.mode === 'infinite'
+                              ? computeInfiniteElapsedMs(timerState, nowTick)
+                              : 0,
+                          timerRunStart:
+                            timerState.mode === 'infinite' && timerState.status === 'running'
+                              ? timerState.runStart ?? null
+                              : null,
                         }
                       : m,
                     nowTick
@@ -1315,7 +1787,15 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                   const memberMuted = !!room.mutedUserIds?.includes(m.userId);
                   const recentlyNudged = nowTick - (nudgedUids[m.userId] || 0) < 15000;
                   const memberLevel = m.level ?? (isYou ? userLevel : 1);
-                  const tierVisual = getTierVisualStyle(getLevelTier(memberLevel).key);
+                  const memberBounty =
+                    m.bounty ??
+                    (isYou ? profileSnapshot?.bounty : undefined) ??
+                    computeSeedBounty(memberLevel, m.totalFocusHours || 0);
+                  const memberBountyTier =
+                    m.bountyTier ??
+                    (isYou ? profileSnapshot?.bountyTier : undefined) ??
+                    getBountyTier(memberBounty, m.totalFocusHours || 0);
+                  const tierVisual = getTierVisualStyle(bountyTierToRingKey(memberBountyTier));
                   const memberEmoji =
                     m.avatarEmoji || (isYou ? profileSnapshot?.avatarEmoji : undefined);
                   const memberPhoto = sanitizeAvatarPhotoUrl(
@@ -1344,7 +1824,7 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                         type="button"
                         onClick={() => void handleOpenMemberProfile(m)}
                         data-testid={`memberCard-${m.userId}`}
-                        aria-label={`View ${m.displayName}'s Season 1 Flex Card`}
+                        aria-label={`View ${m.displayName}'s Wanted Poster`}
                         className="flex items-start gap-3 text-left w-full group focus:outline-none"
                       >
                         {/* Tier-Ringed Avatar */}
@@ -1390,11 +1870,14 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                             <span className="font-semibold text-sm text-white truncate group-hover:text-[var(--accent-text)] transition-colors">
                               {m.displayName}
                             </span>
-                            <LevelBadge
-                              level={memberLevel}
-                              size="xs"
-                              showTier
-                            />
+                            <span
+                              data-testid={`memberBounty-${m.userId}`}
+                              className="text-[10.5px] font-bold px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-200 border border-amber-500/30 tabular-nums shrink-0"
+                              title={`Bounty: ${formatPosterBounty(memberBounty)}`}
+                            >
+                              ฿ {formatCompactBountyNumber(memberBounty)}
+                            </span>
+                            <BountyTierBadge tier={memberBountyTier} size="xs" />
                             {isYou && (
                               <span className="text-[10px] px-1.5 py-0.5 rounded bg-white/10 text-white/70">
                                 You
@@ -1431,20 +1914,76 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                               }`}
                             >
                               {isFocusing &&
-                                (liveCountdown
-                                  ? `🔥 Focus · ${formatCompactTimer(liveCountdown.remainingMs)}`
-                                  : '🔥 Deep Focus')}
+                                (liveCountdown ? (
+                                  <>
+                                    {liveCountdown.mode === 'infinite' ? '∞ Infinite · ' : '🔥 Focus · '}
+                                    <span
+                                      style={
+                                        effectiveNow || m.nowMode ? clockFontStyle : undefined
+                                      }
+                                    >
+                                      {formatMemberTimerText(
+                                        liveCountdown.mode === 'infinite'
+                                          ? formatCountUpClock(liveCountdown.elapsedMs || 0)
+                                          : formatCompactTimer(liveCountdown.remainingMs),
+                                        effectiveNow,
+                                        m.nowMode
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    {'🔥 Deep Focus'}
+                                    {(effectiveNow || m.nowMode) && (
+                                      <>
+                                        {' · '}
+                                        <span style={clockFontStyle}>{NOW_DISPLAY_TEXT}</span>
+                                      </>
+                                    )}
+                                  </>
+                                ))}
                               {isBreak &&
-                                (liveCountdown?.isBreakOvertime
-                                  ? `☕ Break overtime +${formatCompactTimer(liveCountdown.overtimeMs)}`
-                                  : liveCountdown
-                                  ? `☕ Break · ${formatCompactTimer(liveCountdown.remainingMs)}`
-                                  : '☕ On Break')}
+                                (liveCountdown?.isBreakOvertime ? (
+                                  <>
+                                    {'☕ Break overtime '}
+                                    <span style={effectiveNow || m.nowMode ? clockFontStyle : undefined}>
+                                      {effectiveNow || m.nowMode
+                                        ? NOW_DISPLAY_TEXT
+                                        : `+${formatCompactTimer(liveCountdown.overtimeMs)}`}
+                                    </span>
+                                  </>
+                                ) : liveCountdown ? (
+                                  <>
+                                    {'☕ Break · '}
+                                    <span style={effectiveNow || m.nowMode ? clockFontStyle : undefined}>
+                                      {formatMemberTimerText(
+                                        formatCompactTimer(liveCountdown.remainingMs),
+                                        effectiveNow,
+                                        m.nowMode
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  '☕ On Break'
+                                ))}
                               {!isFocusing &&
                                 !isBreak &&
-                                (liveCountdown
-                                  ? `⏳ Paused · ${formatCompactTimer(liveCountdown.remainingMs)}`
-                                  : '⏳ Ready')}
+                                (liveCountdown ? (
+                                  <>
+                                    {'⏳ Paused · '}
+                                    <span style={effectiveNow || m.nowMode ? clockFontStyle : undefined}>
+                                      {formatMemberTimerText(
+                                        liveCountdown.mode === 'infinite'
+                                          ? formatCountUpClock(liveCountdown.elapsedMs || 0)
+                                          : formatCompactTimer(liveCountdown.remainingMs),
+                                        effectiveNow,
+                                        m.nowMode
+                                      )}
+                                    </span>
+                                  </>
+                                ) : (
+                                  '⏳ Ready'
+                                ))}
                             </span>
                             <span className="text-white/20">•</span>
                             <span className="text-[11px] text-white/60 tabular-nums">
@@ -1602,7 +2141,14 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                     const isReaction = msg.type === 'reaction';
                     const isNudge = msg.type === 'nudge';
                     const senderMember = members.find(m => m.userId === msg.senderId);
-                    const senderLevel = senderMember?.level ?? (isYou ? userLevel : undefined);
+                    const senderBounty =
+                      senderMember?.bounty ?? (isYou ? profileSnapshot?.bounty : undefined);
+                    const senderTier =
+                      senderMember?.bountyTier ??
+                      (isYou ? profileSnapshot?.bountyTier : undefined) ??
+                      (typeof senderBounty === 'number'
+                        ? getBountyTier(senderBounty, senderMember?.totalFocusHours || 0)
+                        : undefined);
 
                     if (isSystem) {
                       return (
@@ -1633,15 +2179,15 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
                       >
                         <div className="flex items-center gap-1.5 text-[10px] text-white/40 mb-0.5 px-1">
                           <span>{msg.senderName}</span>
-                          {typeof senderLevel === 'number' && (
-                            <LevelBadge level={senderLevel} size="xs" />
-                          )}
+                          {senderTier && <BountyTierBadge tier={senderTier} size="xs" />}
                           <span>•</span>
-                          <span>
-                            {new Date(msg.createdAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                          <span style={effectiveNow ? clockFontStyle : undefined}>
+                            {effectiveNow
+                              ? NOW_DISPLAY_TEXT
+                              : new Date(msg.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
                           </span>
                         </div>
                         <div
@@ -1712,10 +2258,124 @@ export const StudyRoomPanel: React.FC<StudyRoomPanelProps> = ({
             </div>
           )}
 
+          {/* Tab 3: Most Wanted Global Leaderboard */}
+          {activeTab === 'wanted' && (
+            <div className="p-4 sm:p-5 flex flex-col gap-3 overflow-y-auto flex-1" data-testid="mostWantedPanel">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h3 className="text-sm font-bold text-amber-200 m-0">
+                    🏴‍☠️ Most Wanted Pirates (Top 50)
+                  </h3>
+                  <p className="text-[11px] text-white/55 m-0">
+                    Global Berry rankings ordered highest to lowest. Tap any pirate to view their Wanted Poster.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadMostWanted()}
+                  disabled={mostWantedLoading}
+                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-white/10 hover:bg-white/20 text-white disabled:opacity-50"
+                >
+                  {mostWantedLoading ? 'Refreshing...' : 'Refresh'}
+                </button>
+              </div>
+
+              {!auth.currentUser && (
+                <div className="px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-200">
+                  Previewing current room crew locally. Sign in with a Cloud account for the global Top 50 Marine Bounty Board.
+                </div>
+              )}
+
+              {mostWantedError && (
+                <div className="px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/30 text-xs text-rose-200">
+                  {mostWantedError}
+                </div>
+              )}
+
+              {mostWantedLoading ? (
+                <div className="py-8 text-center text-xs text-white/50">
+                  Loading Marine Bounty Board...
+                </div>
+              ) : mostWantedList.length === 0 ? (
+                <div className="py-8 text-center text-xs text-white/50">
+                  No pirates posted yet. Complete a focus session to claim your first bounty!
+                </div>
+              ) : (
+                <div className="flex flex-col gap-2">
+                  {mostWantedList.map((pirate, idx) => {
+                    const pBounty = clampBountyValue(pirate.bounty ?? 100000);
+                    const pTier = pirate.bountyTier ?? getBountyTier(pBounty, pirate.rawFocusHours);
+                    const pPhoto = sanitizeAvatarPhotoUrl(pirate.avatarPhotoUrl);
+                    return (
+                      <button
+                        key={pirate.userId}
+                        type="button"
+                        data-testid={`mostWantedRow-${pirate.userId}`}
+                        onClick={() =>
+                          setSelectedProfileModal({
+                            member: {
+                              userId: pirate.userId,
+                              displayName: pirate.displayName,
+                              status: 'idle',
+                              todayFocusMs: 0,
+                              isHost: false,
+                              joinedAt: Date.now(),
+                              lastActive: pirate.updatedAt,
+                              bounty: pBounty,
+                              peakBounty: pirate.peakBounty ?? pBounty,
+                              bountyTier: pTier,
+                            },
+                            profile: pirate,
+                          })
+                        }
+                        className="w-full p-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.08] border border-white/10 flex items-center justify-between gap-3 text-left transition-colors"
+                      >
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          <span className="w-7 text-center text-xs font-extrabold text-amber-300 shrink-0 tabular-nums">
+                            {idx === 0 ? '🥇' : idx === 1 ? '🥈' : idx === 2 ? '🥉' : `#${idx + 1}`}
+                          </span>
+                          <div className="w-8 h-8 rounded-full bg-[#1a1b26] border border-amber-500/35 flex items-center justify-center text-xs font-bold overflow-hidden shrink-0">
+                            {pPhoto ? (
+                              <img
+                                src={pPhoto}
+                                alt={pirate.displayName}
+                                className="w-full h-full object-cover"
+                              />
+                            ) : pirate.avatarEmoji ? (
+                              <span>{pirate.avatarEmoji}</span>
+                            ) : (
+                              pirate.displayName.slice(0, 2).toUpperCase()
+                            )}
+                          </div>
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-bold text-white truncate">
+                                {pirate.displayName}
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded text-[9.5px] font-bold uppercase bg-amber-500/15 text-amber-200 border border-amber-500/30">
+                                {pTier}
+                              </span>
+                            </div>
+                            <span className="text-[10.5px] text-white/50">
+                              {(pirate.rawFocusHours || 0).toFixed(1)}h focus · {pirate.streakDays || 0}d streak
+                            </span>
+                          </div>
+                        </div>
+                        <span className="text-xs font-extrabold text-amber-300 tabular-nums shrink-0">
+                          {formatPosterBounty(pBounty)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
         </div>
       )}
 
-      {/* Member Season 1 Flex Card Modal */}
+      {/* Member Wanted Poster Modal */}
       {selectedProfileModal && (
         <UserProfileModal
           isOpen

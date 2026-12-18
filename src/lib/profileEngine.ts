@@ -1,4 +1,5 @@
 import type { Session } from '../types';
+import type { BountyTierName } from './bountyConfig';
 import {
   MAX_SEASON_LEVEL,
   MIN_SEASON_LEVEL,
@@ -33,6 +34,13 @@ export interface PublicProfile {
   hardcorePercent: number;
   streakDays: number;
   sessionsCount: number;
+  bounty?: number;
+  peakBounty?: number;
+  bountyTier?: BountyTierName;
+  bountyVersion?: number;
+  lastActiveDate?: string | null;
+  lastDecayCheck?: string | null;
+  streakFreezeWeek?: string | null;
   updatedAt: number;
 }
 
@@ -230,17 +238,4 @@ export function computeProfileStats(
     streakDays: Math.max(0, Math.floor(Number(streakDays) || 0)),
     sessionsCount: completedFocusSessions.length,
   };
-}
-
-export function formatFlexCardText(profile: PublicProfile): string {
-  const tier = getLevelTier(profile.level);
-  const bestTier = getLevelTier(profile.highestLevel);
-  const lines = [
-    `${profile.avatarEmoji || tier.icon} ${profile.displayName} — Lv.${profile.level} ${tier.name} (Season 1)`,
-    `Hours: ${profile.rawFocusHours.toFixed(1)}h · Hardcore: ${profile.hardcorePercent}% · Streak: ${profile.streakDays}d · Peak: Lv.${profile.highestLevel} (${bestTier.name})`,
-  ];
-  if (profile.bio) {
-    lines.push(`"${profile.bio}"`);
-  }
-  return lines.join('\n');
 }

@@ -210,3 +210,70 @@ test('pdfStudio opens with shortcut P, supports maximize/restore, snap and focus
   assert.equal(state.windows.pdfStudio.isOpen, false);
 });
 
+test('peakusCli opens with shortcut K in full screen across desktop, tablet, and mobile viewports', () => {
+  for (const [vw, vh] of [
+    [1440, 900],
+    [1024, 768],
+    [390, 844],
+  ]) {
+    let state = createInitialDesktopWindowsState(vw, vh);
+    assert.equal(ALL_TOOL_WINDOW_IDS.includes('peakusCli'), true);
+
+    state = toggleToolFromShortcutOrMenu(state, 'peakusCli', vw, vh);
+    assert.equal(state.windows.peakusCli.isOpen, true);
+    assert.equal(state.windows.peakusCli.isMaximized, true);
+    assert.deepEqual(state.windows.peakusCli.bounds, { x: 0, y: 0, width: vw, height: vh });
+    assert.equal(getTopFocusedWindowId(state), 'peakusCli');
+
+    // Maximize/drag/resize attempts keep peakusCli full screen
+    state = toggleMaximizeWindow(state, 'peakusCli', vw, vh);
+    assert.equal(state.windows.peakusCli.isMaximized, true);
+    assert.deepEqual(state.windows.peakusCli.bounds, { x: 0, y: 0, width: vw, height: vh });
+
+    state = applyWindowDragStop(state, 'peakusCli', 120, 80, null, vw, vh);
+    assert.deepEqual(state.windows.peakusCli.bounds, { x: 0, y: 0, width: vw, height: vh });
+
+    state = applyWindowResizeStop(
+      state,
+      'peakusCli',
+      { x: 50, y: 50, width: 600, height: 480 },
+      vw,
+      vh
+    );
+    assert.deepEqual(state.windows.peakusCli.bounds, { x: 0, y: 0, width: vw, height: vh });
+
+    state = toggleToolFromShortcutOrMenu(state, 'peakusCli', vw, vh);
+    assert.equal(state.windows.peakusCli.isOpen, false);
+  }
+});
+
+test('sanitizeDesktopWindowsState promotes legacy floating peakusCli bounds to full screen', () => {
+  const sanitized = sanitizeDesktopWindowsState(
+    {
+      windows: {
+        peakusCli: {
+          id: 'peakusCli',
+          isOpen: true,
+          isMinimized: false,
+          isMaximized: false,
+          snapZone: null,
+          bounds: { x: 200, y: 120, width: 780, height: 620 },
+          prevBounds: null,
+        },
+      },
+      zOrder: ['peakusCli'],
+    },
+    1440,
+    900
+  );
+
+  assert.equal(sanitized.windows.peakusCli.isOpen, true);
+  assert.equal(sanitized.windows.peakusCli.isMaximized, true);
+  assert.deepEqual(sanitized.windows.peakusCli.bounds, {
+    x: 0,
+    y: 0,
+    width: 1440,
+    height: 900,
+  });
+});
+

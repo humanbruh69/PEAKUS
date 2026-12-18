@@ -14,6 +14,8 @@ import {
   resetWholeSessionSavingFocus,
   extendFlowFocus,
   takeBreakFromFlow,
+  getFlowPromptVariant,
+  finishCountdownFromFlow,
   toLocalDateKey,
   getPhaseDurationMs,
   toTimerPhase,
@@ -362,6 +364,18 @@ test('Flow mode extendFlowFocus sets drift-free 10m targetEndTime and takeBreakF
   assert.equal(breakState.cycleTally, 2);
   assert.equal(breakState.durationMs, 5 * 60 * 1000);
   assert.equal(breakState.targetEndTime, now + 5000 + 5 * 60 * 1000);
+
+  // Countdown mode with Flow Mode enabled asks Continue or Finish instead of Continue or Break
+  assert.equal(getFlowPromptVariant('pomodoro'), 'break');
+  assert.equal(getFlowPromptVariant('countdown'), 'finish');
+
+  const finishedCountdown = finishCountdownFromFlow(extended, 50);
+  assert.equal(finishedCountdown.phase, 'FOCUS');
+  assert.equal(finishedCountdown.status, 'idle');
+  assert.equal(finishedCountdown.cycleTally, 2);
+  assert.equal(finishedCountdown.durationMs, 50 * 60 * 1000);
+  assert.equal(finishedCountdown.remainingMs, 50 * 60 * 1000);
+  assert.equal(finishedCountdown.targetEndTime, null);
 });
 
 test('formatWholeSessionResetToast reports completed cycles before reset (e.g. 3/4 -> 0/4)', () => {

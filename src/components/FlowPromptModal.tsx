@@ -1,50 +1,77 @@
 import React, { useEffect, useRef, useState } from 'react';
 import type { LanguageCode } from '../lib/i18n';
+import type { FlowPromptVariant } from '../lib/pomodoroEngine';
 
 interface FlowPromptModalProps {
   open: boolean;
   language: LanguageCode;
+  variant?: FlowPromptVariant;
   autoBreakSeconds?: number;
-  onContinue: () => void; // Keep Working (+10 min)
-  onCancel: () => void; // Take a Break
+  onContinue: () => void; // Continue / Keep Working (+10 min)
+  onCancel: () => void; // Take a Break (pomodoro) or Finish (countdown)
 }
 
-const COPY: Record<
-  LanguageCode,
-  {
-    title: string;
-    subtitle: string;
-    takeBreak: string;
-    keepWorking: string;
-    startingIn: (s: number) => string;
-  }
-> = {
-  en: {
-    title: 'Great Focus Session!',
-    subtitle: 'Time for a break. Would you like to rest?',
-    takeBreak: 'Take a Break',
-    keepWorking: 'Keep Working (+10 min)',
-    startingIn: (s: number) => `Starting break in ${s}s`,
+interface FlowPromptCopy {
+  title: string;
+  subtitle: string;
+  primaryAction: string;
+  secondaryAction: string;
+  countdownLabel: (s: number) => string;
+}
+
+const COPY_BY_VARIANT: Record<FlowPromptVariant, Record<LanguageCode, FlowPromptCopy>> = {
+  break: {
+    en: {
+      title: 'Great Focus Session!',
+      subtitle: 'Time for a break. Would you like to rest?',
+      primaryAction: 'Take a Break',
+      secondaryAction: 'Keep Working (+10 min)',
+      countdownLabel: (s: number) => `Starting break in ${s}s`,
+    },
+    ta: {
+      title: 'சிறந்த கவன அமர்வு!',
+      subtitle: 'இடைவேளை நேரம். ஓய்வு எடுக்க விரும்புகிறீர்களா?',
+      primaryAction: 'இடைவேளை எடு',
+      secondaryAction: 'தொடர்ந்து செய் (+10 நிமிடம்)',
+      countdownLabel: (s: number) => `${s} வினாடிகளில் இடைவேளை தொடங்கும்`,
+    },
+    es: {
+      title: '¡Gran sesión de foco!',
+      subtitle: 'Es hora de descansar. ¿Querés tomar una pausa?',
+      primaryAction: 'Tomar un descanso',
+      secondaryAction: 'Seguir trabajando (+10 min)',
+      countdownLabel: (s: number) => `Iniciando descanso en ${s}s`,
+    },
   },
-  ta: {
-    title: 'சிறந்த கவன அமர்வு!',
-    subtitle: 'இடைவேளை நேரம். ஓய்வு எடுக்க விரும்புகிறீர்களா?',
-    takeBreak: 'இடைவேளை எடு',
-    keepWorking: 'தொடர்ந்து செய் (+10 நிமிடம்)',
-    startingIn: (s: number) => `${s} வினாடிகளில் இடைவேளை தொடங்கும்`,
-  },
-  es: {
-    title: '¡Gran sesión de foco!',
-    subtitle: 'Es hora de descansar. ¿Querés tomar una pausa?',
-    takeBreak: 'Tomar un descanso',
-    keepWorking: 'Seguir trabajando (+10 min)',
-    startingIn: (s: number) => `Iniciando descanso en ${s}s`,
+  finish: {
+    en: {
+      title: 'Countdown Complete!',
+      subtitle: 'Great focus! Would you like to continue or finish?',
+      primaryAction: 'Finish',
+      secondaryAction: 'Continue (+10 min)',
+      countdownLabel: (s: number) => `Finishing in ${s}s`,
+    },
+    ta: {
+      title: 'பின்னணிக்கணிப்பு முடிந்தது!',
+      subtitle: 'சிறந்த கவனம்! தொடர விரும்புகிறீர்களா அல்லது முடிக்கவா?',
+      primaryAction: 'முடி',
+      secondaryAction: 'தொடர் (+10 நிமிடம்)',
+      countdownLabel: (s: number) => `${s} வினாடிகளில் முடியும்`,
+    },
+    es: {
+      title: '¡Cuenta regresiva completada!',
+      subtitle: '¡Buen foco! ¿Querés continuar o finalizar?',
+      primaryAction: 'Finalizar',
+      secondaryAction: 'Continuar (+10 min)',
+      countdownLabel: (s: number) => `Finalizando en ${s}s`,
+    },
   },
 };
 
 export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
   open,
   language,
+  variant = 'break',
   autoBreakSeconds = 10,
   onContinue,
   onCancel,
@@ -55,7 +82,7 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
   const onCancelRef = useRef(onCancel);
   onCancelRef.current = onCancel;
 
-  // Drift-free auto-countdown to start break automatically at 0s
+  // Drift-free auto-countdown to trigger primary completion action at 0s
   useEffect(() => {
     if (!open) {
       triggeredRef.current = false;
@@ -100,13 +127,16 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
 
   if (!open) return null;
 
-  const c = COPY[language] || COPY.en;
+  const variantCopy = COPY_BY_VARIANT[variant] || COPY_BY_VARIANT.break;
+  const c = variantCopy[language] || variantCopy.en;
   const secondsLeft = Math.max(0, Math.ceil(remainingMs / 1000));
   const progressPct = Math.max(0, Math.min(100, (remainingMs / totalMs) * 100));
 
   return (
     <div
       className="modal-overlay"
+      data-testid="flowPromptModal"
+      data-variant={variant}
       role="dialog"
       aria-modal="true"
       aria-labelledby="flowPromptTitle"
@@ -199,6 +229,7 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
         <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
           <button
             type="button"
+            data-testid="flowPromptPrimaryBtn"
             autoFocus
             onClick={() => {
               if (!triggeredRef.current) {
@@ -226,11 +257,12 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
               e.currentTarget.style.background = 'rgba(255, 255, 255, 0.22)';
             }}
           >
-            {c.takeBreak}
+            {c.primaryAction}
           </button>
 
           <button
             type="button"
+            data-testid="flowPromptContinueBtn"
             onClick={() => {
               triggeredRef.current = true;
               onContinue();
@@ -257,7 +289,7 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
               e.currentTarget.style.borderColor = 'rgba(255, 255, 255, 0.1)';
             }}
           >
-            {c.keepWorking}
+            {c.secondaryAction}
           </button>
         </div>
 
@@ -272,7 +304,7 @@ export const FlowPromptModal: React.FC<FlowPromptModalProps> = ({
               fontVariantNumeric: 'tabular-nums',
             }}
           >
-            {c.startingIn(secondsLeft)}
+            {c.countdownLabel(secondsLeft)}
           </div>
           <div
             style={{

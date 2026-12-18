@@ -7,7 +7,8 @@ export type ToolWindowId =
   | 'weather'
   | 'roomChat'
   | 'studyTube'
-  | 'pdfStudio';
+  | 'pdfStudio'
+  | 'peakusCli';
 
 export type SnapZone = 'left' | 'right' | 'top' | null;
 
@@ -60,6 +61,7 @@ export const ALL_TOOL_WINDOW_IDS: ToolWindowId[] = [
   'roomChat',
   'studyTube',
   'pdfStudio',
+  'peakusCli',
 ];
 
 export const TOOL_WINDOW_META: Record<ToolWindowId, ToolWindowMeta> = {
@@ -145,6 +147,18 @@ export const TOOL_WINDOW_META: Record<ToolWindowId, ToolWindowMeta> = {
     minHeight: 460,
     staggerOffset: { x: 45, y: -10 },
   },
+  peakusCli: {
+    id: 'peakusCli',
+    titleKey: 'peakusCli',
+    fallbackTitle: 'Peakus CLI',
+    iconName: 'terminal',
+    shortcut: 'K',
+    defaultWidth: 780,
+    defaultHeight: 620,
+    minWidth: 420,
+    minHeight: 420,
+    staggerOffset: { x: -20, y: -12 },
+  },
 };
 
 export function clampBoundsToViewport(
@@ -172,11 +186,26 @@ export function clampBoundsToViewport(
   return { x, y, width, height };
 }
 
+export function computeFullscreenRect(
+  viewportW: number,
+  viewportH: number
+): WindowBounds {
+  return {
+    x: 0,
+    y: 0,
+    width: Math.max(320, Math.round(viewportW)),
+    height: Math.max(320, Math.round(viewportH)),
+  };
+}
+
 export function getDefaultWindowBounds(
   id: ToolWindowId,
   viewportW: number,
   viewportH: number
 ): WindowBounds {
+  if (id === 'peakusCli') {
+    return computeFullscreenRect(viewportW, viewportH);
+  }
   const meta = TOOL_WINDOW_META[id];
   const safeW = Math.max(360, viewportW);
   const safeH = Math.max(400, viewportH);
@@ -205,12 +234,13 @@ export function createInitialDesktopWindowsState(
 ): DesktopWindowsState {
   const windows = {} as Record<ToolWindowId, WindowState>;
   for (const id of ALL_TOOL_WINDOW_IDS) {
+    const isCli = id === 'peakusCli';
     windows[id] = {
       id,
       isOpen: false,
       isMinimized: false,
-      isMaximized: false,
-      snapZone: null,
+      isMaximized: isCli,
+      snapZone: isCli ? 'top' : null,
       bounds: getDefaultWindowBounds(id, viewportW, viewportH),
       prevBounds: null,
     };
@@ -310,7 +340,10 @@ export function openOrRestoreWindow(
 ): DesktopWindowsState {
   const cur = state.windows[id];
   const meta = TOOL_WINDOW_META[id];
-  const nextBounds = cur.isMaximized
+  const isCli = id === 'peakusCli';
+  const nextBounds = isCli
+    ? computeFullscreenRect(viewportW, viewportH)
+    : cur.isMaximized
     ? computeSnapRect('top', viewportW, viewportH)
     : cur.snapZone
     ? computeSnapRect(cur.snapZone, viewportW, viewportH)
@@ -324,6 +357,8 @@ export function openOrRestoreWindow(
         ...cur,
         isOpen: true,
         isMinimized: false,
+        isMaximized: isCli ? true : cur.isMaximized,
+        snapZone: isCli ? 'top' : cur.snapZone,
         bounds: nextBounds,
       },
     },
@@ -376,6 +411,27 @@ export function toggleMaximizeWindow(
 ): DesktopWindowsState {
   const cur = state.windows[id];
   const meta = TOOL_WINDOW_META[id];
+
+  if (id === 'peakusCli') {
+    return bringWindowToFront(
+      {
+        ...state,
+        windows: {
+          ...state.windows,
+          [id]: {
+            ...cur,
+            isOpen: true,
+            isMinimized: false,
+            isMaximized: true,
+            snapZone: 'top',
+            prevBounds: null,
+            bounds: computeFullscreenRect(viewportW, viewportH),
+          },
+        },
+      },
+      id
+    );
+  }
 
   if (cur.isMaximized) {
     const restored = cur.prevBounds
@@ -434,6 +490,25 @@ export function applyWindowDragStop(
 ): DesktopWindowsState {
   const cur = state.windows[id];
   const meta = TOOL_WINDOW_META[id];
+
+  if (id === 'peakusCli') {
+    return bringWindowToFront(
+      {
+        ...state,
+        windows: {
+          ...state.windows,
+          [id]: {
+            ...cur,
+            isMaximized: true,
+            snapZone: 'top',
+            prevBounds: null,
+            bounds: computeFullscreenRect(viewportW, viewportH),
+          },
+        },
+      },
+      id
+    );
+  }
 
   if (snapZone) {
     const savedPrev = cur.snapZone && cur.prevBounds ? cur.prevBounds : cur.bounds;
@@ -494,6 +569,24 @@ export function applyWindowResizeStop(
   viewportH: number
 ): DesktopWindowsState {
   const cur = state.windows[id];
+  if (id === 'peakusCli') {
+    return bringWindowToFront(
+      {
+        ...state,
+        windows: {
+          ...state.windows,
+          [id]: {
+            ...cur,
+            isMaximized: true,
+            snapZone: 'top',
+            prevBounds: null,
+            bounds: computeFullscreenRect(viewportW, viewportH),
+          },
+        },
+      },
+      id
+    );
+  }
   const meta = TOOL_WINDOW_META[id];
   const clamped = clampBoundsToViewport(bounds, viewportW, viewportH, meta.minWidth, meta.minHeight);
 
@@ -577,24 +670,30 @@ export function sanitizeDesktopWindowsState(
       const rw = rawWindows[id] as Record<string, unknown> | undefined;
       if (!rw || typeof rw !== 'object') continue;
       const meta = TOOL_WINDOW_META[id];
-      const snapZone: SnapZone =
-        rw.snapZone === 'left' || rw.snapZone === 'right' || rw.snapZone === 'top'
-          ? rw.snapZone
-          : null;
-      const isMaximized = Boolean(rw.isMaximized);
+      const isCli = id === 'peakusCli';
+      const snapZone: SnapZone = isCli
+        ? 'top'
+        : rw.snapZone === 'left' || rw.snapZone === 'right' || rw.snapZone === 'top'
+        ? rw.snapZone
+        : null;
+      const isMaximized = isCli ? true : Boolean(rw.isMaximized);
       const isOpen = Boolean(rw.isOpen);
       const isMinimized = isOpen && Boolean(rw.isMinimized);
 
       const rawBounds = isValidBounds(rw.bounds)
         ? rw.bounds
         : fallback.windows[id].bounds;
-      const clampedBounds = isMaximized
+      const clampedBounds = isCli
+        ? computeFullscreenRect(viewportW, viewportH)
+        : isMaximized
         ? computeSnapRect('top', viewportW, viewportH)
         : snapZone
         ? computeSnapRect(snapZone, viewportW, viewportH)
         : clampBoundsToViewport(rawBounds, viewportW, viewportH, meta.minWidth, meta.minHeight);
 
-      const prevBounds = isValidBounds(rw.prevBounds)
+      const prevBounds = isCli
+        ? null
+        : isValidBounds(rw.prevBounds)
         ? clampBoundsToViewport(rw.prevBounds, viewportW, viewportH, meta.minWidth, meta.minHeight)
         : null;
 

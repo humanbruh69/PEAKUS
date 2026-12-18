@@ -5,10 +5,18 @@ import { sync } from '../lib/sync';
 import type { LanguageCode } from '../types';
 import { t } from '../lib/i18n';
 import {
+  createNoteFile,
+  deleteNoteFile,
   getNotesStats,
   isRichNotesEmpty,
+  loadNotesCollection,
+  MAX_NOTE_FILES,
   normalizeNotesInput,
+  renameNoteFile,
   sanitizeRichNotesHtml,
+  saveNotesCollection,
+  upsertNoteFileContent,
+  type NotesCollection,
 } from '../lib/notesEngine';
 import { useDopamine } from './DopamineProvider';
 
@@ -83,16 +91,39 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
   onConfirm,
 }) => {
   const { triggerKeystroke, keystrokesEnabled, soundJuiceEnabled, toggleKeystrokes } = useDopamine();
+  const [collection, setCollection] = useState<NotesCollection>(() => {
+    const initialText = notes ?? Store.loadNotesDoc().text;
+    const loaded = loadNotesCollection(initialText);
+    const active = loaded.files.find(f => f.id === loaded.activeId) || loaded.files[0];
+    // Keep active file synced with initial app notes if collection was brand new and empty
+    if (loaded.files.length === 1 && !active.content && initialText) {
+      const seeded = upsertNoteFileContent(loaded, active.id, initialText);
+      saveNotesCollection(seeded);
+      return seeded;
+    }
+    return loaded;
+  });
+  const activeFile = useMemo(
+    () => collection.files.find(f => f.id === collection.activeId) || collection.files[0],
+    [collection]
+  );
   const [html, setHtml] = useState<string>(() =>
-    normalizeNotesInput(notes ?? Store.loadNotesDoc().text)
+    normalizeNotesInput(activeFile?.content ?? notes ?? Store.loadNotesDoc().text)
   );
   const [isSaving, setIsSaving] = useState(false);
   const [formatState, setFormatState] = useState<FormatState>(DEFAULT_FORMAT_STATE);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState<string>('');
 
   const editorRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   const saveTimeout = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingValueRef = useRef<string | null>(null);
   const lastCommittedRef = useRef<string>(html);
+  const collectionRef = useRef<NotesCollection>(collection);
+  collectionRef.current = collection;
+  const activeFileIdRef = useRef<string>(activeFile?.id || 'note-main');
+  activeFileIdRef.current = activeFile?.id || 'note-main';
   const isFocusedRef = useRef(false);
   const onUpdateNotesRef = useRef(onUpdateNotes);
   onUpdateNotesRef.current = onUpdateNotes;
@@ -109,6 +140,17 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
     const normalized = isRichNotesEmpty(clean) ? '' : clean;
     pendingValueRef.current = null;
     lastCommittedRef.current = normalized;
+
+    const nextCol = upsertNoteFileContent(
+      collectionRef.current,
+      activeFileIdRef.current,
+      normalized,
+      Date.now()
+    );
+    collectionRef.current = nextCol;
+    setCollection(nextCol);
+    saveNotesCollection(nextCol);
+
     Store.saveNotes(normalized, Date.now());
     setIsSaving(false);
     sync.touch();
@@ -124,11 +166,20 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
   // Sync external note updates (e.g. Calculator -> Notes, StudyBot -> Notes, Cloud Sync)
   useEffect(() => {
     if (pendingValueRef.current !== null) return;
-    const rawSource = typeof notes === 'string' ? notes : open ? Store.loadNotesDoc().text : '';
-    const nextNormalized = normalizeNotesInput(rawSource);
-    if (nextNormalized !== lastCommittedRef.current || open) {
+    if (typeof notes !== 'string') return;
+    const nextNormalized = normalizeNotesInput(notes);
+    if (nextNormalized !== lastCommittedRef.current) {
       lastCommittedRef.current = nextNormalized;
       setHtml(nextNormalized);
+      const nextCol = upsertNoteFileContent(
+        collectionRef.current,
+        activeFileIdRef.current,
+        nextNormalized,
+        Date.now()
+      );
+      collectionRef.current = nextCol;
+      setCollection(nextCol);
+      saveNotesCollection(nextCol);
       if (editorRef.current && !isFocusedRef.current && editorRef.current.innerHTML !== nextNormalized) {
         editorRef.current.innerHTML = nextNormalized;
       }
@@ -138,13 +189,128 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
     }
   }, [open, notes]);
 
-  // Ensure editor DOM matches state when opened
+  // Ensure editor DOM matches state when opened or switching active note file
   useEffect(() => {
     if (!open || !editorRef.current) return;
     if (editorRef.current.innerHTML !== html) {
       editorRef.current.innerHTML = html;
     }
-  }, [open]);
+  }, [open, activeFile?.id]);
+
+  // Focus inline rename input when starting rename
+  useEffect(() => {
+    if (renamingId && renameInputRef.current) {
+      renameInputRef.current.focus();
+      renameInputRef.current.select();
+    }
+  }, [renamingId]);
+
+  const handleSelectNoteFile = useCallback(
+    (targetId: string) => {
+      if (targetId === activeFileIdRef.current) return;
+      flushPendingSave();
+      const target = collectionRef.current.files.find(f => f.id === targetId);
+      if (!target) return;
+      const nextCol: NotesCollection = { ...collectionRef.current, activeId: target.id };
+      collectionRef.current = nextCol;
+      activeFileIdRef.current = target.id;
+      setCollection(nextCol);
+      saveNotesCollection(nextCol);
+      const nextHtml = normalizeNotesInput(target.content);
+      lastCommittedRef.current = nextHtml;
+      setHtml(nextHtml);
+      setIsSaving(false);
+      if (editorRef.current) {
+        editorRef.current.innerHTML = nextHtml;
+      }
+      Store.saveNotes(nextHtml, Date.now());
+      if (onUpdateNotesRef.current) onUpdateNotesRef.current(nextHtml);
+    },
+    [flushPendingSave]
+  );
+
+  const handleCreateNoteFile = useCallback(() => {
+    flushPendingSave();
+    if (collectionRef.current.files.length >= MAX_NOTE_FILES) return;
+    const nextNum = collectionRef.current.files.length + 1;
+    const newFile = createNoteFile(`Note ${nextNum}`, '');
+    const nextCol: NotesCollection = {
+      activeId: newFile.id,
+      files: [...collectionRef.current.files, newFile],
+    };
+    collectionRef.current = nextCol;
+    activeFileIdRef.current = newFile.id;
+    setCollection(nextCol);
+    saveNotesCollection(nextCol);
+    lastCommittedRef.current = '';
+    setHtml('');
+    setIsSaving(false);
+    if (editorRef.current) {
+      editorRef.current.innerHTML = '';
+      editorRef.current.focus();
+    }
+    Store.saveNotes('', Date.now());
+    if (onUpdateNotesRef.current) onUpdateNotesRef.current('');
+    setRenamingId(newFile.id);
+    setRenameDraft(newFile.title);
+  }, [flushPendingSave]);
+
+  const commitRename = useCallback(() => {
+    if (!renamingId) return;
+    const trimmed = renameDraft.trim();
+    if (trimmed) {
+      const nextCol = renameNoteFile(collectionRef.current, renamingId, trimmed, Date.now());
+      collectionRef.current = nextCol;
+      setCollection(nextCol);
+      saveNotesCollection(nextCol);
+    }
+    setRenamingId(null);
+    setRenameDraft('');
+  }, [renamingId, renameDraft]);
+
+  const handleDeleteNoteFile = useCallback(
+    (targetId: string) => {
+      if (collectionRef.current.files.length <= 1) return;
+      const target = collectionRef.current.files.find(f => f.id === targetId);
+      if (!target) return;
+
+      const executeDelete = () => {
+        if (targetId === activeFileIdRef.current && saveTimeout.current) {
+          clearTimeout(saveTimeout.current);
+          saveTimeout.current = null;
+          pendingValueRef.current = null;
+        }
+        const nextCol = deleteNoteFile(collectionRef.current, targetId);
+        collectionRef.current = nextCol;
+        setCollection(nextCol);
+        saveNotesCollection(nextCol);
+        const nextActive = nextCol.files.find(f => f.id === nextCol.activeId) || nextCol.files[0];
+        activeFileIdRef.current = nextActive.id;
+        const nextHtml = normalizeNotesInput(nextActive.content);
+        lastCommittedRef.current = nextHtml;
+        setHtml(nextHtml);
+        if (editorRef.current) {
+          editorRef.current.innerHTML = nextHtml;
+        }
+        Store.saveNotes(nextHtml, Date.now());
+        if (onUpdateNotesRef.current) onUpdateNotesRef.current(nextHtml);
+      };
+
+      const targetEmpty = isRichNotesEmpty(target.content);
+      if (!targetEmpty && onConfirm) {
+        onConfirm(
+          `Delete "${target.title}"?`,
+          'This note file and its contents will be permanently removed.',
+          'Delete',
+          executeDelete,
+          true
+        );
+        return;
+      }
+      executeDelete();
+    },
+    [onConfirm]
+  );
 
   const updateToolbarState = useCallback(() => {
     const editor = editorRef.current;
@@ -594,6 +760,100 @@ export const NotesPopover: React.FC<NotesPopoverProps> = ({
       className="pop notes-pop window-embedded"
       aria-label={t('notepadTitle', language)}
     >
+      {/* Multi-file Note Tabs Bar */}
+      <div className="notes-files-bar" role="tablist" aria-label="Note files">
+        <div className="notes-files-scroll">
+          {collection.files.map(file => {
+            const isActive = file.id === activeFile?.id;
+            const isRenaming = renamingId === file.id;
+            return (
+              <div
+                key={file.id}
+                className={`notes-file-tab ${isActive ? 'is-active' : ''}`}
+              >
+                {isRenaming ? (
+                  <input
+                    ref={renameInputRef}
+                    type="text"
+                    className="notes-file-rename-input"
+                    value={renameDraft}
+                    maxLength={48}
+                    aria-label="Rename note file"
+                    onChange={e => setRenameDraft(e.target.value)}
+                    onBlur={commitRename}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitRename();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setRenamingId(null);
+                        setRenameDraft('');
+                      }
+                    }}
+                  />
+                ) : (
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className="notes-file-tab-btn"
+                    title={`${file.title} (double-click to rename)`}
+                    onClick={() => handleSelectNoteFile(file.id)}
+                    onDoubleClick={() => {
+                      setRenamingId(file.id);
+                      setRenameDraft(file.title);
+                    }}
+                  >
+                    <span className="notes-file-tab-name">{file.title}</span>
+                  </button>
+                )}
+                {isActive && !isRenaming && (
+                  <button
+                    type="button"
+                    className="notes-file-action-btn"
+                    aria-label={`Rename ${file.title}`}
+                    title="Rename note"
+                    onClick={e => {
+                      e.stopPropagation();
+                      setRenamingId(file.id);
+                      setRenameDraft(file.title);
+                    }}
+                  >
+                    ✎
+                  </button>
+                )}
+                {collection.files.length > 1 && !isRenaming && (
+                  <button
+                    type="button"
+                    className="notes-file-action-btn is-del"
+                    aria-label={`Delete ${file.title}`}
+                    title="Delete note file"
+                    onClick={e => {
+                      e.stopPropagation();
+                      handleDeleteNoteFile(file.id);
+                    }}
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        <button
+          type="button"
+          className="notes-file-new-btn"
+          data-testid="notesNewFileBtn"
+          disabled={collection.files.length >= MAX_NOTE_FILES}
+          aria-label="Create new note file"
+          title={`New note file (${collection.files.length}/${MAX_NOTE_FILES})`}
+          onClick={handleCreateNoteFile}
+        >
+          + New
+        </button>
+      </div>
+
       {/* Meta Row: Word & Character Counter + Trash Button */}
       <div className="notes-meta-bar">
         <div className="notes-counts" data-testid="notesWordCount">

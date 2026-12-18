@@ -10,7 +10,8 @@ import {
   User,
 } from 'firebase/auth';
 import { auth } from '../lib/firebase';
-import { Session, Settings, TimerState } from '../types';
+import { Session, Settings, TimerState, type ClockStyle } from '../types';
+import { getClockFontInlineStyle, NOW_DISPLAY_TEXT } from '../lib/clockDisplay';
 import {
   pushCloudDomains,
   clearLocalDeviceWorkspace,
@@ -24,7 +25,14 @@ import {
   saveLocalProfileMeta,
   type PublicProfile,
 } from '../lib/profileEngine';
+import {
+  computeSeedBounty,
+  getBountyTier,
+  loadLocalBountyRecord,
+  type BountyRecord,
+} from '../lib/bountyEngine';
 import { fetchPublicProfile, syncMyPublicProfile } from '../lib/userProfileSync';
+import { toLocalDateKey } from '../lib/pomodoroEngine';
 import { FlexCard } from './UserProfileModal';
 import { Icon } from './Icons';
 
@@ -37,6 +45,8 @@ interface CloudAccountSectionProps {
   lang?: string;
   onUpdateSettingsName?: (name: string) => void;
   onForceSync?: () => Promise<boolean>;
+  nowMode?: boolean;
+  clockStyle?: ClockStyle;
 }
 
 export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
@@ -46,6 +56,8 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
   onToast,
   onUpdateSettingsName,
   onForceSync,
+  nowMode = false,
+  clockStyle = 'bold',
 }) => {
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
   const [mode, setMode] = useState<'signin' | 'signup'>('signin');
@@ -56,9 +68,28 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
   const [savingName, setSavingName] = useState(false);
   const [savingFlex, setSavingFlex] = useState(false);
   const [profileMeta, setProfileMeta] = useState(() => loadLocalProfileMeta());
+  const [bountyRecord, setBountyRecord] = useState<BountyRecord | null>(() => loadLocalBountyRecord());
+  const [bountyAnimKey, setBountyAnimKey] = useState(0);
+  const [prevBounty, setPrevBounty] = useState<number | undefined>(undefined);
   const [loading, setLoading] = useState(false);
   const [syncingNow, setSyncingNow] = useState(false);
   const [syncState, setSyncState] = useState<CloudSyncStatusState>(() => getCloudSyncStatus());
+
+  useEffect(() => {
+    const onBountyUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<BountyRecord>).detail;
+      if (!detail) return;
+      setBountyRecord(prev => {
+        if (prev && prev.bounty !== detail.bounty) {
+          setPrevBounty(prev.bounty);
+          setBountyAnimKey(k => k + 1);
+        }
+        return detail;
+      });
+    };
+    window.addEventListener('peakus:bounty-updated', onBountyUpdated);
+    return () => window.removeEventListener('peakus:bounty-updated', onBountyUpdated);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -95,15 +126,26 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
     }
   }, [currentUser?.displayName, settings.name, editingName]);
 
+  const effectiveStreakDays = useMemo(() => {
+    const todayKey = toLocalDateKey();
+    const focusedToday = sessions.some(
+      s => s.kind === 'focus' && s.ms > 0 && toLocalDateKey(s.end || s.start) === todayKey
+    );
+    if (!focusedToday && bountyRecord?.streakResetDate === todayKey) {
+      return 0;
+    }
+    return streakDays;
+  }, [sessions, streakDays, bountyRecord?.streakResetDate]);
+
   const computedMetrics = useMemo(
     () =>
       computeProfileStats(
         sessions,
-        streakDays,
+        effectiveStreakDays,
         settings.timer?.streakGoal || 25,
         profileMeta.highestLevel
       ),
-    [sessions, streakDays, settings.timer?.streakGoal, profileMeta.highestLevel]
+    [sessions, effectiveStreakDays, settings.timer?.streakGoal, profileMeta.highestLevel]
   );
 
   // Keep highest season rank monotonically updated locally
@@ -121,6 +163,10 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
       settings.name?.trim() ||
       currentUser?.email?.split('@')[0] ||
       'Peakus Scholar';
+    const seedBounty = computeSeedBounty(computedMetrics.level, computedMetrics.rawFocusHours);
+    const bounty = bountyRecord?.bounty ?? seedBounty;
+    const peakBounty = Math.max(bounty, bountyRecord?.peakBounty ?? bounty);
+    const bountyTier = bountyRecord?.bountyTier ?? getBountyTier(bounty, computedMetrics.rawFocusHours);
     return {
       userId: currentUser?.uid || 'local-preview-you',
       displayName: fallbackName,
@@ -133,9 +179,13 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
       hardcorePercent: computedMetrics.hardcorePercent,
       streakDays: computedMetrics.streakDays,
       sessionsCount: computedMetrics.sessionsCount,
+      bounty,
+      peakBounty,
+      bountyTier,
+      streakFreezeWeek: bountyRecord?.streakFreezeWeek ?? null,
       updatedAt: Date.now(),
     };
-  }, [currentUser, settings.name, profileMeta, computedMetrics]);
+  }, [currentUser, settings.name, profileMeta, computedMetrics, bountyRecord]);
 
   const handleSaveFlexProfile = async (patch: {
     displayName: string;
@@ -181,7 +231,7 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
           sessionsCount: computedMetrics.sessionsCount,
         });
       }
-      onToast('Flex Card profile updated.');
+        onToast('Wanted Poster profile updated.');
     } catch {
       onToast('Saved locally; cloud profile sync will retry when online.', 'err');
     } finally {
@@ -319,6 +369,8 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
         editable
         googlePhotoUrl={currentUser?.photoURL || undefined}
         saving={savingFlex}
+        bountyAnimKey={bountyAnimKey}
+        previousBounty={prevBounty}
         onSaveProfile={handleSaveFlexProfile}
         onToast={onToast}
       />
@@ -326,30 +378,44 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
   );
 
   if (currentUser) {
-    const badgeColor =
-      syncState.status === 'error'
-        ? '#f87171'
-        : syncState.status === 'syncing'
-        ? '#fbbf24'
-        : '#34d399';
-    const badgeBg =
-      syncState.status === 'error'
-        ? 'rgba(248, 113, 113, 0.14)'
-        : syncState.status === 'syncing'
-        ? 'rgba(251, 191, 36, 0.14)'
-        : 'rgba(52, 211, 153, 0.12)';
-    const badgeBorder =
-      syncState.status === 'error'
-        ? 'rgba(248, 113, 113, 0.35)'
-        : syncState.status === 'syncing'
-        ? 'rgba(251, 191, 36, 0.35)'
-        : 'rgba(52, 211, 153, 0.25)';
-    const badgeText =
-      syncState.status === 'error'
-        ? 'Sync issue'
-        : syncState.status === 'syncing'
-        ? 'Syncing...'
-        : 'Auto-sync active';
+    const hasPending = syncState.pendingCount > 0;
+    const isOfflineState = !syncState.isOnline || syncState.status === 'offline';
+    const badgeColor = isOfflineState
+      ? '#fbbf24'
+      : syncState.status === 'error'
+      ? '#f87171'
+      : syncState.status === 'syncing'
+      ? '#93c5fd'
+      : '#34d399';
+    const badgeBg = isOfflineState
+      ? 'rgba(245, 158, 11, 0.14)'
+      : syncState.status === 'error'
+      ? 'rgba(248, 113, 113, 0.14)'
+      : syncState.status === 'syncing'
+      ? 'rgba(59, 130, 246, 0.14)'
+      : 'rgba(52, 211, 153, 0.12)';
+    const badgeBorder = isOfflineState
+      ? 'rgba(245, 158, 11, 0.35)'
+      : syncState.status === 'error'
+      ? 'rgba(248, 113, 113, 0.35)'
+      : syncState.status === 'syncing'
+      ? 'rgba(59, 130, 246, 0.35)'
+      : 'rgba(52, 211, 153, 0.25)';
+    const badgeText = isOfflineState
+      ? hasPending
+        ? `Offline · ${syncState.pendingCount} queued`
+        : 'Offline · Cached'
+      : syncState.status === 'error'
+      ? hasPending
+        ? `Retry queued (${syncState.pendingCount})`
+        : 'Sync issue'
+      : syncState.status === 'syncing'
+      ? hasPending
+        ? `Pushing ${syncState.pendingCount} cached...`
+        : 'Syncing...'
+      : hasPending
+      ? `${syncState.pendingCount} queued`
+      : 'Auto-sync active';
 
     return (
       <>
@@ -393,9 +459,21 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
               </div>
               <p style={{ margin: '2px 0 0', fontSize: '12px', color: 'var(--muted)' }}>
                 {currentUser.email}
-                {syncState.lastSyncedAt
-                  ? ` · Synced ${new Date(syncState.lastSyncedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                  : ''}
+                {syncState.lastSyncedAt ? (
+                  <>
+                    {' · Synced '}
+                    <span style={nowMode ? getClockFontInlineStyle(clockStyle) : undefined}>
+                      {nowMode
+                        ? NOW_DISPLAY_TEXT
+                        : new Date(syncState.lastSyncedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                    </span>
+                  </>
+                ) : (
+                  ''
+                )}
               </p>
             </div>
           </div>
@@ -405,11 +483,15 @@ export const CloudAccountSection: React.FC<CloudAccountSectionProps> = ({
               <button
                 type="button"
                 className="btn"
-                disabled={syncingNow}
+                disabled={syncingNow || isOfflineState}
                 style={{ fontSize: '13px', padding: '6px 14px', minHeight: '34px' }}
                 onClick={handleManualSync}
               >
-                {syncingNow ? 'Syncing...' : 'Sync Now'}
+                {syncingNow
+                  ? 'Syncing...'
+                  : hasPending
+                  ? `Push ${syncState.pendingCount} Queued`
+                  : 'Sync Now'}
               </button>
             )}
             <button

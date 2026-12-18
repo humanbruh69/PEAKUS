@@ -30,6 +30,10 @@ service cloud.firestore {
           'hardcorePercent',
           'streakDays',
           'sessionsCount',
+          'bounty',
+          'peakBounty',
+          'bountyTier',
+          'bountyVersion',
           'updatedAt'
         ])
         && data.keys().hasOnly([
@@ -44,6 +48,13 @@ service cloud.firestore {
           'hardcorePercent',
           'streakDays',
           'sessionsCount',
+          'bounty',
+          'peakBounty',
+          'bountyTier',
+          'bountyVersion',
+          'lastActiveDate',
+          'lastDecayCheck',
+          'streakFreezeWeek',
           'updatedAt'
         ])
         && data.userId == request.auth.uid
@@ -73,8 +84,32 @@ service cloud.firestore {
         && (data.sessionsCount is int || data.sessionsCount is float)
         && data.sessionsCount >= 0
         && data.sessionsCount <= 1000000
+        && (data.bounty is int || data.bounty is float)
+        && data.bounty >= 100000
+        && data.bounty <= 1000000000000
+        && (data.peakBounty is int || data.peakBounty is float)
+        && data.peakBounty >= 100000
+        && data.peakBounty <= 1000000000000
+        && data.peakBounty >= data.bounty
+        && data.bountyTier in ['Rookie', 'Supernova', 'Warlord', 'Yonko', 'Pirate King']
+        && data.bountyVersion == 1
+        && (!('lastActiveDate' in data) || data.lastActiveDate == null || (data.lastActiveDate is string && data.lastActiveDate.size() <= 16))
+        && (!('lastDecayCheck' in data) || data.lastDecayCheck == null || (data.lastDecayCheck is string && data.lastDecayCheck.size() <= 16))
+        && (!('streakFreezeWeek' in data) || data.streakFreezeWeek == null || (data.streakFreezeWeek is string && data.streakFreezeWeek.size() <= 16))
         && (data.updatedAt is int || data.updatedAt is float)
         && data.updatedAt > 0;
+    }
+
+    function isValidMemory(data, userId) {
+      return data.keys().hasAll(['content', 'category', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['content', 'category', 'userId', 'createdAt', 'updatedAt'])
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 1500
+        && data.category in ['preference', 'fact', 'study', 'project']
+        && (!('userId' in data) || (data.userId is string && data.userId == userId))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     // User accounts & synchronized cloud data (Private PII isolated)
@@ -88,12 +123,34 @@ service cloud.firestore {
                     && isValidId(userId)
                     && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid)
                     && (!('userId' in resource.data) || resource.data.userId == request.auth.uid);
+
+      // Private assistant cloud memories scoped strictly to owning user
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId) && isValidId(userId);
+        allow create: if isOwner(userId)
+                      && isValidId(userId)
+                      && isValidId(memoryId)
+                      && isValidMemory(request.resource.data, userId)
+                      && request.resource.data.createdAt == request.time
+                      && request.resource.data.updatedAt == request.time
+                      && (!('userId' in request.resource.data) || request.resource.data.userId == request.auth.uid);
+        allow update: if isOwner(userId)
+                      && isValidId(userId)
+                      && isValidId(memoryId)
+                      && isValidMemory(request.resource.data, userId)
+                      && request.resource.data.createdAt == resource.data.createdAt
+                      && request.resource.data.updatedAt == request.time
+                      && (!('userId' in resource.data) || !('userId' in request.resource.data) || request.resource.data.userId == resource.data.userId)
+                      && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content', 'category', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(memoryId);
+      }
     }
 
-    // Public Season 1 Flex Card profiles (Zero private PII)
+    // Public Wanted Poster profiles & Most Wanted leaderboard (Zero private PII)
     match /publicProfiles/{userId} {
       allow get: if isSignedIn() && isValidId(userId);
-      allow list: if false;
+      allow list: if isSignedIn() && request.query.limit != null && request.query.limit <= 50;
       allow create: if isOwner(userId)
                     && isValidId(userId)
                     && isValidPublicProfile(request.resource.data);
@@ -101,6 +158,11 @@ service cloud.firestore {
                     && isValidId(userId)
                     && isValidPublicProfile(request.resource.data)
                     && request.resource.data.userId == resource.data.userId
+                    && (!('peakBounty' in resource.data) || (
+                      request.resource.data.peakBounty >= resource.data.peakBounty
+                      && request.resource.data.bounty >= request.resource.data.peakBounty * 0.6
+                    ))
+                    && request.resource.data.bounty >= request.resource.data.peakBounty * 0.6
                     && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
                       'displayName',
                       'bio',
@@ -112,6 +174,13 @@ service cloud.firestore {
                       'hardcorePercent',
                       'streakDays',
                       'sessionsCount',
+                      'bounty',
+                      'peakBounty',
+                      'bountyTier',
+                      'bountyVersion',
+                      'lastActiveDate',
+                      'lastDecayCheck',
+                      'streakFreezeWeek',
                       'updatedAt'
                     ]);
       allow delete: if isOwner(userId) && isValidId(userId);

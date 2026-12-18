@@ -8,6 +8,12 @@ import {
   getNotesStats,
   appendLineToRichNotes,
   isRichNotesEmpty,
+  createNoteFile,
+  sanitizeNotesCollection,
+  upsertNoteFileContent,
+  renameNoteFile,
+  deleteNoteFile,
+  MAX_NOTE_FILES,
 } from './notesEngine';
 
 test('sanitizeRichNotesHtml strips dangerous scripts, event handlers, and keeps allowed formatting', () => {
@@ -57,3 +63,30 @@ test('appendLineToRichNotes merges plain text and existing rich notes cleanly', 
   assert.equal(second, '<h1>Math</h1><p>sin(30) = 0.5</p>');
   assert.equal(normalizeNotesInput('legacy plain note'), '<p>legacy plain note</p>');
 });
+
+test('multi-file notes collection supports create, upsert, rename, delete, and fallback', () => {
+  assert.equal(MAX_NOTE_FILES, 30);
+  const seeded = sanitizeNotesCollection(null, '<p>Seeded note</p>');
+  assert.equal(seeded.files.length, 1);
+  assert.equal(seeded.activeId, seeded.files[0].id);
+  assert.equal(seeded.files[0].content, '<p>Seeded note</p>');
+
+  const extra = createNoteFile('Physics Formulas', '<p>F = ma</p>');
+  const withTwo = { activeId: extra.id, files: [...seeded.files, extra] };
+
+  const updated = upsertNoteFileContent(withTwo, extra.id, '<p>E = mc^2</p>', 1234);
+  assert.equal(updated.files[1].content, '<p>E = mc^2</p>');
+  assert.equal(updated.files[1].updatedAt, 1234);
+
+  const renamed = renameNoteFile(updated, extra.id, '  Relativity  ', 2345);
+  assert.equal(renamed.files[1].title, 'Relativity');
+
+  const afterDelete = deleteNoteFile(renamed, extra.id);
+  assert.equal(afterDelete.files.length, 1);
+  assert.equal(afterDelete.activeId, seeded.files[0].id);
+
+  // Deleting the last remaining file is a no-op
+  const kept = deleteNoteFile(afterDelete, afterDelete.files[0].id);
+  assert.equal(kept.files.length, 1);
+});
+

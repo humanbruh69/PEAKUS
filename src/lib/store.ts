@@ -20,6 +20,7 @@ import {
   type DopamineProfileStats,
   type DopaminePrefs,
 } from './dopamineEngine';
+import { enforceInfiniteModeRules } from './infiniteEngine';
 
 export const Store = (() => {
   const K = {
@@ -128,7 +129,7 @@ export const Store = (() => {
     t.countdown = intIn(t.countdown, 1, 600, 50);
     t.volume = intIn(t.volume, 0, 100, 65);
     t.streakGoal = intIn(t.streakGoal, 1, 600, 25);
-    if (!['pomodoro', 'countdown'].includes(t.mode)) t.mode = 'pomodoro';
+    if (!['pomodoro', 'countdown', 'infinite'].includes(t.mode)) t.mode = 'pomodoro';
     if (!['emoji', 'dots', 'numbers', 'none'].includes(t.tallies)) t.tallies = 'emoji';
     if (typeof t.tallyTheme !== 'string') t.tallyTheme = DEFAULTS.timer.tallyTheme || 'growing_tree';
     if (!Array.isArray(t.customTallyEmojis)) {
@@ -137,7 +138,9 @@ export const Store = (() => {
     if (typeof t.label !== 'string') t.label = DEFAULTS.timer.label;
     t.label = t.label.slice(0, 120);
     t.hardcoreMode = !!t.hardcoreMode;
-    if (t.hardcoreMode) {
+    if (t.mode === 'infinite') {
+      Object.assign(t, enforceInfiniteModeRules(t));
+    } else if (t.hardcoreMode) {
       t.mode = 'pomodoro';
       t.cycles = 4;
       t.autoBreak = true;
@@ -149,6 +152,7 @@ export const Store = (() => {
     if (!['bold', 'thin', 'minimal', 'serif', 'hand', 'minimal-light', 'serif-condensed', 'outfit', 'plus-jakarta', 'dm-sans', 'fraunces', 'space-mono', 'syne'].includes(c.style)) c.style = 'bold';
     c.size = intIn(c.size, 50, 170, 100);
     c.color = U.normalizeHex(c.color) || '#ffffff';
+    c.nowMode = !!c.nowMode;
 
     s.appearance.accent = U.normalizeHex(s.appearance.accent) || DEFAULTS.appearance.accent;
     if (!['auto', 'on', 'off'].includes(s.appearance.animation)) s.appearance.animation = 'auto';
@@ -252,7 +256,7 @@ export const Store = (() => {
         });
       }
     }
-    out.sessions.sort((a, b) => a.start - b.start);
+    out.sessions.sort((a, b) => (b.end - a.end) || (b.start - a.start));
     if (Array.isArray(raw.taskDone)) {
       for (const d of raw.taskDone) {
         if (U.isObj(d) && typeof d.taskId === 'string' && Number.isFinite(+d.at)) {
@@ -297,11 +301,21 @@ export const Store = (() => {
     loadHistory: () => normHistory(read(K.history, {})),
     saveHistory: (h: HistoryState) => write(K.history, h),
     loadSessions: (): Session[] => normHistory(read(K.history, {})).sessions,
-    saveSessions: (sessions: Session[]) => {
+    saveSessions: (sessions: Session[], tombstones?: { deletedIds?: string[]; resetClearedAt?: number }) => {
       const prev = normHistory(read(K.history, {}));
+      const sorted = [...sessions].sort((a, b) => (b.end - a.end) || (b.start - a.start));
+      const deleted = { ...prev.deleted };
+      if (tombstones?.deletedIds?.length) {
+        const ts = Date.now();
+        for (const id of tombstones.deletedIds) {
+          if (id) deleted[id] = ts;
+        }
+      }
       write(K.history, {
         ...prev,
-        sessions,
+        sessions: sorted,
+        deleted,
+        clearedAt: tombstones?.resetClearedAt !== undefined ? tombstones.resetClearedAt : prev.clearedAt,
       });
     },
     loadTimer: () => read<TimerState | null>(K.timer, null),

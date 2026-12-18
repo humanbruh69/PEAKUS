@@ -87,11 +87,15 @@
         },
         "timerMode": {
           "type": "string",
-          "description": "Synced or independent timer mode"
+          "description": "Synced or independent timer mode (infinite rooms strictly enforce synced)"
+        },
+        "nowMode": {
+          "type": "boolean",
+          "description": "Whether the room host enabled synced NOW Mode display across the room"
         },
         "timer": {
           "type": "object",
-          "description": "Synchronized room timer state including drift-free targetEndTime"
+          "description": "Synchronized room timer state including drift-free targetEndTime, optional infinite count-up runs/runStart/elapsedMs, and finishEvent"
         },
         "locked": {
           "type": "boolean",
@@ -165,6 +169,10 @@
           "type": "string",
           "description": "Current status (focusing, break, idle)"
         },
+        "timerMode": {
+          "type": "string",
+          "description": "Member active timer mode (pomodoro, countdown, infinite)"
+        },
         "timerPhase": {
           "type": "string",
           "description": "Current timer phase (focus, short, long)"
@@ -176,6 +184,18 @@
         "timerTargetEndAt": {
           "type": ["number", "null"],
           "description": "Epoch timestamp when active timer finishes so partners compute live ticking countdowns without per-second writes"
+        },
+        "timerElapsedMs": {
+          "type": "number",
+          "description": "Accumulated elapsed milliseconds for an active infinite count-up timer"
+        },
+        "timerRunStart": {
+          "type": ["number", "null"],
+          "description": "Epoch timestamp when current infinite timer run resumed"
+        },
+        "nowMode": {
+          "type": "boolean",
+          "description": "Whether member has personal NOW Mode enabled"
         },
         "currentTask": {
           "type": "string",
@@ -222,6 +242,18 @@
           "type": "number",
           "description": "Current daily focus streak"
         },
+        "bounty": {
+          "type": "number",
+          "description": "Current One Piece-style Berry bounty"
+        },
+        "peakBounty": {
+          "type": "number",
+          "description": "Highest Berry bounty achieved"
+        },
+        "bountyTier": {
+          "type": "string",
+          "description": "Pirate bounty tier (Rookie, Supernova, Warlord, Yonko, Pirate King)"
+        },
         "todayFocusMs": {
           "type": "number",
           "description": "Focus milliseconds completed today"
@@ -261,6 +293,17 @@
         "hardcorePercent": { "type": "number", "description": "Hardcore Mode focus share percentage (0-100)" },
         "streakDays": { "type": "number", "description": "Current active daily streak" },
         "sessionsCount": { "type": "number", "description": "Completed focus sessions count" },
+        "bounty": { "type": "number", "description": "Current Berry bounty (>= 100,000)" },
+        "peakBounty": { "type": "number", "description": "Highest Berry bounty achieved" },
+        "bountyTier": {
+          "type": "string",
+          "enum": ["Rookie", "Supernova", "Warlord", "Yonko", "Pirate King"],
+          "description": "Pirate bounty rank tier"
+        },
+        "bountyVersion": { "type": "number", "description": "Bounty schema version (1)" },
+        "lastActiveDate": { "type": ["string", "null"], "description": "Local YYYY-MM-DD of last completed focus session" },
+        "lastDecayCheck": { "type": ["string", "null"], "description": "Local YYYY-MM-DD when inactivity decay was last evaluated" },
+        "streakFreezeWeek": { "type": ["string", "null"], "description": "ISO week YYYY-Www when weekly Streak Freeze was consumed" },
         "updatedAt": { "type": "number", "description": "Unix timestamp in ms" }
       },
       "required": [
@@ -274,6 +317,10 @@
         "hardcorePercent",
         "streakDays",
         "sessionsCount",
+        "bounty",
+        "peakBounty",
+        "bountyTier",
+        "bountyVersion",
         "updatedAt"
       ]
     },
@@ -308,12 +355,48 @@
         }
       },
       "required": ["id", "senderId", "senderName", "text", "type", "createdAt"]
+    },
+    "AssistantMemory": {
+      "title": "AssistantMemory",
+      "description": "Cloud-backed long-term memory entry for Peakus CLI assistant scoped per user",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the memory owner"
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 1500,
+          "description": "Concise memory statement (preference, fact, study context, or project goal)"
+        },
+        "category": {
+          "type": "string",
+          "enum": ["preference", "fact", "study", "project"],
+          "description": "Memory category classification"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp when created"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Firestore server timestamp when last updated"
+        }
+      },
+      "required": ["content", "category", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": "UserProfile",
       "description": "Private user account document storing all synced cloud data"
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": "AssistantMemory",
+      "description": "Private real-time Peakus CLI assistant memories scoped to the owning user"
     },
     "/publicProfiles/{userId}": {
       "schema": "PublicProfile",

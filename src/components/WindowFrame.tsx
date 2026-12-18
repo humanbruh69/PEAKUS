@@ -31,6 +31,7 @@ interface WindowFrameProps {
   onSnapPreviewChange: (zone: SnapZone) => void;
   onDragStopCommit: (id: ToolWindowId, x: number, y: number, snapZone: SnapZone) => void;
   onResizeStopCommit: (id: ToolWindowId, bounds: WindowBounds) => void;
+  framelessCli?: boolean;
   className?: string;
   children: React.ReactNode;
 }
@@ -83,6 +84,7 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
   onSnapPreviewChange,
   onDragStopCommit,
   onResizeStopCommit,
+  framelessCli = false,
   className = '',
   children,
 }) => {
@@ -144,6 +146,67 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
   ]);
 
   if (!windowState.isOpen || windowState.isMinimized) return null;
+
+  // Peakus CLI always opens in full screen irrespective of desktop, tablet, or mobile
+  if (framelessCli) {
+    if (isMobile && !isMobileActive) return null;
+
+    return (
+      <motion.section
+        ref={frameRef}
+        className={`${isMobile ? 'mobile-window-panel ' : ''}cli-fullscreen-panel window-frame ${
+          isFocused ? 'is-focused' : ''
+        } is-cli-frameless ${className}`.trim()}
+        data-testid={`window-${windowState.id}`}
+        data-window-id={windowState.id}
+        data-focused={isFocused ? 'true' : 'false'}
+        data-fullscreen="true"
+        role="dialog"
+        aria-label={title}
+        style={{ zIndex: isMobile ? 30 : zIndex }}
+        initial={animationsDisabled ? false : { opacity: 0, scale: 0.985, y: 12 }}
+        animate={{ opacity: 1, scale: 1, y: 0 }}
+        exit={animationsDisabled ? undefined : { opacity: 0, scale: 0.985, y: 10 }}
+        transition={{ type: 'spring', stiffness: 420, damping: 32, mass: 0.85 }}
+        onMouseDown={() => onFocus(windowState.id)}
+      >
+        <div
+          className={`window-titlebar ${isMobile ? 'is-mobile ' : ''}is-cli-frameless`}
+          data-testid={`windowTitlebar-${windowState.id}`}
+        >
+          <span className="cli-frameless-brand">{title}</span>
+          <div className="window-titlebar-right window-no-drag">
+            <div className="win-dots-controls">
+              <button
+                type="button"
+                className="win-dot-btn is-min"
+                data-testid={`windowMin-${windowState.id}`}
+                aria-label={`Minimize ${title}`}
+                title={isMobile ? 'Minimize' : 'Minimize to dock'}
+                onClick={e => {
+                  e.stopPropagation();
+                  onMinimize(windowState.id);
+                }}
+              />
+              <button
+                type="button"
+                className="win-dot-btn is-close"
+                data-testid={`windowClose-${windowState.id}`}
+                aria-label={`Close ${title}`}
+                title={isMobile ? 'Close' : 'Close (Esc)'}
+                onClick={e => {
+                  e.stopPropagation();
+                  onClose(windowState.id);
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="window-content-host">{children}</div>
+      </motion.section>
+    );
+  }
 
   // On mobile, only the currently selected active non-minimized tab panel is visible
   if (isMobile) {
@@ -222,7 +285,7 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
       dragHandleClassName="window-titlebar"
       cancel=".window-no-drag, button, input, textarea, select, [contenteditable='true']"
       disableDragging={isMaximized}
-      enableResizing={!isMaximized}
+      enableResizing={framelessCli ? false : !isMaximized}
       style={{
         zIndex,
         display: 'flex',
@@ -280,7 +343,9 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
         ref={frameRef}
         className={`window-frame ${isFocused ? 'is-focused' : ''} ${
           isMaximized ? 'is-maximized' : ''
-        } ${windowState.snapZone ? `is-snapped-${windowState.snapZone}` : ''} ${className}`.trim()}
+        } ${windowState.snapZone ? `is-snapped-${windowState.snapZone}` : ''} ${
+          framelessCli ? 'is-cli-frameless' : ''
+        } ${className}`.trim()}
         data-testid={`window-${windowState.id}`}
         data-window-id={windowState.id}
         data-focused={isFocused ? 'true' : 'false'}
@@ -292,67 +357,102 @@ export const WindowFrame: React.FC<WindowFrameProps> = ({
         exit={animationsDisabled ? undefined : { opacity: 0, scale: 0.88, y: 16 }}
         transition={WINDOW_SPRING}
       >
-        <div
-          className="window-titlebar"
-          data-testid={`windowTitlebar-${windowState.id}`}
-          onDoubleClick={e => {
-            if ((e.target as HTMLElement)?.closest('.window-no-drag')) return;
-            onToggleMaximize(windowState.id);
-          }}
-        >
-          <div className="window-title-left">
-            <span className="window-badge-ic" aria-hidden="true">
-              <Icon name={iconName} />
-            </span>
-            <h2 className="window-title-text">{title}</h2>
-            {badge && <span className="tools-beta-badge">{badge}</span>}
-          </div>
-
-          <div className="window-titlebar-right window-no-drag">
-            {headerExtra && <div className="window-header-extra">{headerExtra}</div>}
-            <div className="window-controls">
-              <button
-                type="button"
-                className="win-ctrl-btn win-min"
-                data-testid={`windowMin-${windowState.id}`}
-                aria-label={`Minimize ${title}`}
-                title="Minimize to dock"
-                onClick={e => {
-                  e.stopPropagation();
-                  onMinimize(windowState.id);
-                }}
-              >
-                <Icon name="minus" />
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn win-max"
-                data-testid={`windowMax-${windowState.id}`}
-                aria-label={isMaximized ? `Restore ${title}` : `Maximize ${title}`}
-                title={isMaximized ? 'Restore window' : 'Maximize window'}
-                onClick={e => {
-                  e.stopPropagation();
-                  onToggleMaximize(windowState.id);
-                }}
-              >
-                <Icon name={isMaximized ? 'compress' : 'expand'} />
-              </button>
-              <button
-                type="button"
-                className="win-ctrl-btn win-close"
-                data-testid={`windowClose-${windowState.id}`}
-                aria-label={`Close ${title}`}
-                title="Close (Esc)"
-                onClick={e => {
-                  e.stopPropagation();
-                  onClose(windowState.id);
-                }}
-              >
-                <Icon name="x" />
-              </button>
+        {framelessCli ? (
+          <div
+            className="window-titlebar is-cli-frameless"
+            data-testid={`windowTitlebar-${windowState.id}`}
+          >
+            <span className="cli-frameless-brand">{title}</span>
+            <div className="window-titlebar-right window-no-drag">
+              <div className="win-dots-controls">
+                <button
+                  type="button"
+                  className="win-dot-btn is-min"
+                  data-testid={`windowMin-${windowState.id}`}
+                  aria-label={`Minimize ${title}`}
+                  title="Minimize to dock"
+                  onClick={e => {
+                    e.stopPropagation();
+                    onMinimize(windowState.id);
+                  }}
+                />
+                <button
+                  type="button"
+                  className="win-dot-btn is-close"
+                  data-testid={`windowClose-${windowState.id}`}
+                  aria-label={`Close ${title}`}
+                  title="Close (Esc)"
+                  onClick={e => {
+                    e.stopPropagation();
+                    onClose(windowState.id);
+                  }}
+                />
+              </div>
             </div>
           </div>
-        </div>
+        ) : (
+          <div
+            className="window-titlebar"
+            data-testid={`windowTitlebar-${windowState.id}`}
+            onDoubleClick={e => {
+              if ((e.target as HTMLElement)?.closest('.window-no-drag')) return;
+              onToggleMaximize(windowState.id);
+            }}
+          >
+            <div className="window-title-left">
+              <span className="window-badge-ic" aria-hidden="true">
+                <Icon name={iconName} />
+              </span>
+              <h2 className="window-title-text">{title}</h2>
+              {badge && <span className="tools-beta-badge">{badge}</span>}
+            </div>
+
+            <div className="window-titlebar-right window-no-drag">
+              {headerExtra && <div className="window-header-extra">{headerExtra}</div>}
+              <div className="window-controls">
+                <button
+                  type="button"
+                  className="win-ctrl-btn win-min"
+                  data-testid={`windowMin-${windowState.id}`}
+                  aria-label={`Minimize ${title}`}
+                  title="Minimize to dock"
+                  onClick={e => {
+                    e.stopPropagation();
+                    onMinimize(windowState.id);
+                  }}
+                >
+                  <Icon name="minus" />
+                </button>
+                <button
+                  type="button"
+                  className="win-ctrl-btn win-max"
+                  data-testid={`windowMax-${windowState.id}`}
+                  aria-label={isMaximized ? `Restore ${title}` : `Maximize ${title}`}
+                  title={isMaximized ? 'Restore window' : 'Maximize window'}
+                  onClick={e => {
+                    e.stopPropagation();
+                    onToggleMaximize(windowState.id);
+                  }}
+                >
+                  <Icon name={isMaximized ? 'compress' : 'expand'} />
+                </button>
+                <button
+                  type="button"
+                  className="win-ctrl-btn win-close"
+                  data-testid={`windowClose-${windowState.id}`}
+                  aria-label={`Close ${title}`}
+                  title="Close (Esc)"
+                  onClick={e => {
+                    e.stopPropagation();
+                    onClose(windowState.id);
+                  }}
+                >
+                  <Icon name="x" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         <div className="window-content-host">{children}</div>
       </motion.section>

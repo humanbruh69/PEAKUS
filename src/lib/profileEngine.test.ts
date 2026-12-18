@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import type { Session } from '../types';
 import {
   computeProfileStats,
-  formatFlexCardText,
   getTierVisualStyle,
   sanitizeAvatarEmoji,
   sanitizeAvatarPhotoUrl,
@@ -63,25 +62,8 @@ test('computeProfileStats computes hours, hardcore %, streak, and monotonic high
   assert.equal(stats.highestTier.name, 'Blaze');
 });
 
-test('getTierVisualStyle and formatFlexCardText return consistent tier styles and summary text', () => {
+test('getTierVisualStyle returns consistent tier gradients and colors', () => {
   const legendStyle = getTierVisualStyle('legend');
   assert.ok(legendStyle.ringGradient.includes('linear-gradient'));
-  const text = formatFlexCardText({
-    userId: 'u1',
-    displayName: 'Maya',
-    bio: 'Finals week locked in',
-    avatarEmoji: '🌌',
-    level: 142,
-    highestLevel: 150,
-    rawFocusHours: 215.4,
-    hardcorePercent: 78,
-    streakDays: 19,
-    sessionsCount: 310,
-    updatedAt: 1000,
-  });
-  assert.ok(text.includes('Maya — Lv.142 Ascendant'));
-  assert.ok(text.includes('215.4h'));
-  assert.ok(text.includes('Hardcore: 78%'));
-  assert.ok(text.includes('Peak: Lv.150'));
-  assert.ok(text.includes('"Finals week locked in"'));
+  assert.ok(legendStyle.badgeText.length > 0);
 });

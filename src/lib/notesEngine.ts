@@ -211,3 +211,168 @@ export function appendLineToRichNotes(currentNotes: string, addition: string, ma
   const combined = baseHtml ? `${baseHtml}${addHtml}` : addHtml;
   return combined.slice(0, maxLength);
 }
+
+/* ============================================================
+ * Multi-file Notes Collection (localStorage-backed note tabs)
+ * ============================================================ */
+
+export const NOTES_FILES_STORAGE_KEY = 'peakus_notes_files_v1';
+export const MAX_NOTE_FILES = 30;
+
+export interface NoteFile {
+  id: string;
+  title: string;
+  content: string;
+  updatedAt: number;
+}
+
+export interface NotesCollection {
+  activeId: string;
+  files: NoteFile[];
+}
+
+export function createNoteFileId(): string {
+  return `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+export function sanitizeNoteTitle(raw: unknown, fallback = 'Untitled Note'): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/\s+/g, ' ').trim().slice(0, 48);
+  return cleaned || fallback;
+}
+
+export function createNoteFile(
+  title = 'Untitled Note',
+  content = '',
+  now = Date.now()
+): NoteFile {
+  return {
+    id: createNoteFileId(),
+    title: sanitizeNoteTitle(title, 'Untitled Note'),
+    content: normalizeNotesInput(content),
+    updatedAt: now,
+  };
+}
+
+export function sanitizeNotesCollection(
+  raw: unknown,
+  fallbackContent = '',
+  now = Date.now()
+): NotesCollection {
+  if (!raw || typeof raw !== 'object') {
+    const first: NoteFile = {
+      id: 'note-main',
+      title: 'Quick Notes',
+      content: normalizeNotesInput(fallbackContent),
+      updatedAt: now,
+    };
+    return { activeId: first.id, files: [first] };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const rawFiles = Array.isArray(obj.files) ? obj.files : [];
+  const seen = new Set<string>();
+  const files: NoteFile[] = [];
+
+  for (const item of rawFiles.slice(0, MAX_NOTE_FILES)) {
+    if (!item || typeof item !== 'object') continue;
+    const f = item as Record<string, unknown>;
+    const id =
+      typeof f.id === 'string' && f.id.trim() && !seen.has(f.id.trim())
+        ? f.id.trim().slice(0, 64)
+        : createNoteFileId();
+    seen.add(id);
+    files.push({
+      id,
+      title: sanitizeNoteTitle(f.title, `Note ${files.length + 1}`),
+      content: typeof f.content === 'string' ? normalizeNotesInput(f.content) : '',
+      updatedAt: typeof f.updatedAt === 'number' && Number.isFinite(f.updatedAt) ? f.updatedAt : now,
+    });
+  }
+
+  if (files.length === 0) {
+    const first: NoteFile = {
+      id: 'note-main',
+      title: 'Quick Notes',
+      content: normalizeNotesInput(fallbackContent),
+      updatedAt: now,
+    };
+    return { activeId: first.id, files: [first] };
+  }
+
+  const activeId =
+    typeof obj.activeId === 'string' && files.some(f => f.id === obj.activeId)
+      ? obj.activeId
+      : files[0].id;
+
+  return { activeId, files };
+}
+
+export function upsertNoteFileContent(
+  collection: NotesCollection,
+  id: string,
+  content: string,
+  now = Date.now()
+): NotesCollection {
+  const normalized = normalizeNotesInput(content);
+  const exists = collection.files.some(f => f.id === id);
+  if (!exists) return collection;
+  return {
+    ...collection,
+    files: collection.files.map(f =>
+      f.id === id ? { ...f, content: normalized, updatedAt: now } : f
+    ),
+  };
+}
+
+export function renameNoteFile(
+  collection: NotesCollection,
+  id: string,
+  newTitle: string,
+  now = Date.now()
+): NotesCollection {
+  const cleanTitle = sanitizeNoteTitle(newTitle, '');
+  if (!cleanTitle) return collection;
+  return {
+    ...collection,
+    files: collection.files.map(f =>
+      f.id === id ? { ...f, title: cleanTitle, updatedAt: now } : f
+    ),
+  };
+}
+
+export function deleteNoteFile(
+  collection: NotesCollection,
+  id: string
+): NotesCollection {
+  if (collection.files.length <= 1) return collection;
+  const remaining = collection.files.filter(f => f.id !== id);
+  if (remaining.length === 0) return collection;
+  const nextActiveId =
+    collection.activeId === id ? remaining[0].id : collection.activeId;
+  return {
+    activeId: nextActiveId,
+    files: remaining,
+  };
+}
+
+export function loadNotesCollection(fallbackContent = ''): NotesCollection {
+  try {
+    const raw = localStorage.getItem(NOTES_FILES_STORAGE_KEY);
+    if (!raw) return sanitizeNotesCollection(null, fallbackContent);
+    const parsed = JSON.parse(raw);
+    const col = sanitizeNotesCollection(parsed, fallbackContent);
+    return col;
+  } catch {
+    return sanitizeNotesCollection(null, fallbackContent);
+  }
+}
+
+export function saveNotesCollection(collection: NotesCollection): void {
+  try {
+    localStorage.setItem(NOTES_FILES_STORAGE_KEY, JSON.stringify(collection));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+

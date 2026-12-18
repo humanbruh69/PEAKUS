@@ -54,6 +54,21 @@ import { ToastList, type ToastItem } from './components/ToastList';
 import { ProPrankModal, PRO_PRANK_KEY } from './components/ProPrankModal';
 import { FlowPromptModal } from './components/FlowPromptModal';
 import { PdfStudioPopover } from './components/PdfStudioPopover';
+import { PeakusCliPopover, type PeakusCliActionHandlers } from './components/PeakusCliPopover';
+import {
+  applyControlPomodoroAction,
+  applyDeleteFocusTask,
+  applyDeleteTodoItem,
+  applyUpdateFocusTask,
+  applyUpdateTodoItem,
+  buildPeakusStateSnapshot,
+} from './lib/cliAppTools';
+import { searchCliMemories, type CliMemoryItem } from './lib/cliMemoryEngine';
+import {
+  deleteCloudMemory,
+  saveCloudMemory,
+  subscribeUserMemories,
+} from './lib/cliMemoryStore';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { auth, testConnection } from './lib/firebase';
 import {
@@ -64,15 +79,34 @@ import {
   fetchUserCloudData,
   clearLocalDeviceWorkspace,
   mergeRemoteSettingsWithLocalUploads,
+  isBrowserOnline,
+  refreshOfflineSyncStatus,
+  updateSyncStatus,
   type CloudDomainPatch,
   type CloudSyncDomain,
 } from './lib/cloudSync';
+import {
+  clearProcessedOfflineBountyEarns,
+  getUserOutboxPendingCount,
+  hasOfflineOutboxDomain,
+  loadUserOfflineOutbox,
+  markOfflineOutboxDomains,
+  mergeFocusSessions,
+  mergeFocusStats,
+  mergeTasksByUpdatedAt,
+  mergeTodosByUpdatedAt,
+  queueOfflineBountyEarn,
+  recordDeletedSessionTombstones,
+  setOfflineProfileSyncPending,
+} from './lib/offlineSyncOutbox';
 import { AuthGatewayModal } from './components/AuthGatewayModal';
 import { ResetSegmentModal } from './components/ResetSegmentModal';
 import { OfflineBackgroundModal } from './components/OfflineBackgroundModal';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import {
   broadcastRoomTimer,
   updateMemberPresence,
+  updateRoomSettings,
   subscribeToStudyRoom,
   subscribeToRoomMembers,
   subscribeToRoomMessages,
@@ -87,6 +121,24 @@ import {
   type RoomMessage,
   type RoomSpace,
 } from './lib/studyRooms';
+import { isEffectiveNowMode, NOW_DISPLAY_TEXT } from './lib/clockDisplay';
+import {
+  canEnableHardcoreForMode,
+  computeInfiniteElapsedMs,
+  enforceInfiniteModeRules,
+  finishInfiniteTimer,
+  formatCountUpClock,
+  INFINITE_PROCESSED_FINISHES_KEY,
+  MAX_STORED_FINISH_IDS,
+  pauseInfiniteTimer,
+  resetInfiniteTimerState,
+  resolveFollowerInfiniteFinish,
+  resolveSyncedInfiniteTimerState,
+  sanitizeRuns,
+  startInfiniteTimer,
+  sumRunsMs,
+  type InfiniteFinishEvent,
+} from './lib/infiniteEngine';
 import { getSpaceAudioBlockMessage, type SpaceAudioBlocker } from './lib/spacesExperience';
 import {
   extractInviteRoomCode,
@@ -128,6 +180,7 @@ import {
   toLocalDateKey,
   recordPartialFocusStat,
   canPauseTimer,
+  getFlowPromptVariant,
   HARDCORE_REQUIRED_SESSIONS,
 } from './lib/pomodoroEngine';
 import {
@@ -147,13 +200,27 @@ import {
   sanitizeDopamineStats,
   type DopamineProfileStats,
 } from './lib/dopamineEngine';
-import { computeSeasonLevel } from './lib/levelEngine';
 import {
   computeProfileStats,
   loadLocalProfileMeta,
   saveLocalProfileMeta,
 } from './lib/profileEngine';
 import { syncMyPublicProfile } from './lib/userProfileSync';
+import {
+  applyLocalBountyEarn,
+  applyLocalBountySeedAndDecay,
+  computeSeedBounty,
+  getBountyTier,
+  getNextBountyTierProgress,
+  loadLocalBountyRecord,
+  type BountyRecord,
+} from './lib/bountyEngine';
+import {
+  earnBountyInFirestore,
+  reconcileOfflineBountyInFirestore,
+  seedAndDecayBountyInFirestore,
+  type BountySyncProfileInput,
+} from './lib/bountySync';
 import { dopamineAudio } from './lib/dopamineAudio';
 import { WindowFrame } from './components/WindowFrame';
 import { Icon } from './components/Icons';
@@ -213,12 +280,22 @@ export const App: React.FC = () => {
   const notesRef = useRef(notes);
   notesRef.current = notes;
   const [statsVersion, setStatsVersion] = useState(0);
+  const [infiniteTick, setInfiniteTick] = useState(0);
+  const [bountyRecord, setBountyRecord] = useState<BountyRecord | null>(() => loadLocalBountyRecord());
+  const bountyRecordRef = useRef(bountyRecord);
+  bountyRecordRef.current = bountyRecord;
+  const bountyDecayBootedRef = useRef(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [confirmModal, setConfirmModal] = useState<ConfirmState | null>(null);
 
   // Mandatory Auth & Cloud State
   const [currentUser, setCurrentUser] = useState<User | null>(auth.currentUser);
   const [authChecking, setAuthChecking] = useState<boolean>(true);
+  const [cliMemories, setCliMemories] = useState<CliMemoryItem[]>([]);
+  const [cliMemoriesLoading, setCliMemoriesLoading] = useState<boolean>(true);
+  const [cliMemoriesError, setCliMemoriesError] = useState<string | null>(null);
+  const cliMemoriesRef = useRef<CliMemoryItem[]>(cliMemories);
+  cliMemoriesRef.current = cliMemories;
 
   // Reset Segment Modal & Offline Background Modal State
   const [showResetSegmentModal, setShowResetSegmentModal] = useState<boolean>(false);
@@ -237,6 +314,7 @@ export const App: React.FC = () => {
     durationMs: number;
     autoStart: boolean;
     nextCycle: number;
+    mode: 'pomodoro' | 'countdown' | 'infinite';
   } | null>(null);
 
   // Zen Mode state (HUD hidden across all 3 tabs)
@@ -278,6 +356,35 @@ export const App: React.FC = () => {
     }
   });
 
+  // Real-time Firestore listener for Peakus CLI cloud memories (users/{uid}/memories)
+  useEffect(() => {
+    if (authChecking && !isLocalPreviewBypass) return;
+    if (!currentUser && !isLocalPreviewBypass) {
+      setCliMemories([]);
+      setCliMemoriesLoading(false);
+      setCliMemoriesError(null);
+      return;
+    }
+    setCliMemoriesLoading(true);
+    setCliMemoriesError(null);
+    const unsubscribe = subscribeUserMemories(
+      currentUser?.uid || null,
+      { isPreviewBypass: isLocalPreviewBypass },
+      {
+        onData: items => {
+          setCliMemories(items);
+          setCliMemoriesLoading(false);
+          setCliMemoriesError(null);
+        },
+        onError: msg => {
+          setCliMemoriesLoading(false);
+          setCliMemoriesError(msg);
+        },
+      }
+    );
+    return () => unsubscribe();
+  }, [authChecking, currentUser, isLocalPreviewBypass]);
+
   // Popovers & Modal State
   const [tasksOpen, setTasksOpen] = useState(false);
   const [soundsOpen, setSoundsOpen] = useState(false);
@@ -311,6 +418,8 @@ export const App: React.FC = () => {
   const calculatorOpen = desktopWindows.windows.calculator.isOpen && !desktopWindows.windows.calculator.isMinimized;
   const todoOpen = desktopWindows.windows.todo.isOpen && !desktopWindows.windows.todo.isMinimized;
   const weatherOpen = desktopWindows.windows.weather.isOpen && !desktopWindows.windows.weather.isMinimized;
+  const cliOpen =
+    !!desktopWindows.windows.peakusCli?.isOpen && !desktopWindows.windows.peakusCli?.isMinimized;
   const roomChatOpen =
     !!desktopWindows.windows.roomChat?.isOpen && !desktopWindows.windows.roomChat?.isMinimized;
 
@@ -512,14 +621,34 @@ export const App: React.FC = () => {
   const [ownRoomTaskText, setOwnRoomTaskText] = useState<string | undefined>(undefined);
   const [ownRoomTaskDone, setOwnRoomTaskDone] = useState<boolean>(false);
 
+  // Late-joiner tracking & processed host finish event deduplication for Infinite Rooms
+  const myRoomJoinedAtRef = useRef<number | null>(null);
+  const [roomJoinedAtState, setRoomJoinedAtState] = useState<number | null>(null);
+  const processedRoomFinishesRef = useRef<Set<string>>(
+    (() => {
+      try {
+        const raw = localStorage.getItem(INFINITE_PROCESSED_FINISHES_KEY);
+        const parsed = raw ? JSON.parse(raw) : [];
+        return new Set<string>(Array.isArray(parsed) ? parsed.filter(x => typeof x === 'string') : []);
+      } catch {
+        return new Set<string>();
+      }
+    })()
+  );
+
   // Active Task
   const activeTask = tasks.find(item => item.active && !item.deleted && !item.done);
+  const activeTaskRef = useRef(activeTask);
+  activeTaskRef.current = activeTask;
   const lang = settings.language || 'en';
 
   // Calculate duration for a phase
   const getPhaseDuration = useCallback(
     (phase: TimerPhase, currentSettings: Settings) => {
       const tSettings = currentSettings.timer;
+      if (tSettings.mode === 'infinite') {
+        return 0;
+      }
       if (tSettings.mode === 'countdown') {
         return tSettings.countdown * 60000;
       }
@@ -542,6 +671,31 @@ export const App: React.FC = () => {
   // Timer State
   const [timerState, setTimerState] = useState<TimerState>(() => {
     const saved = Store.loadTimer();
+    if (settings.timer.mode === 'infinite') {
+      if (saved && saved.mode === 'infinite') {
+        const status: TimerStatus = saved.status === 'running' || saved.status === 'paused' ? saved.status : 'idle';
+        const restoredRuns = sanitizeRuns(saved.runs);
+        const baseElapsed = Array.isArray(saved.runs)
+          ? sumRunsMs(restoredRuns)
+          : status === 'paused'
+          ? Math.max(0, Number(saved.elapsedMs) || 0)
+          : 0;
+        return {
+          ...saved,
+          mode: 'infinite',
+          phase: 'focus',
+          status,
+          durationMs: 0,
+          remainingMs: 0,
+          targetEndTime: null,
+          elapsedMs: baseElapsed,
+          runs: restoredRuns,
+          runStart: status === 'running' ? saved.runStart ?? Date.now() : null,
+          cycle: saved.cycle || 0,
+        };
+      }
+      return resetInfiniteTimerState(saved?.cycle || 0);
+    }
     const phase: TimerPhase = saved?.phase || 'focus';
     const status: TimerStatus = saved?.status || 'idle';
     const duration = getPhaseDuration(phase, settings);
@@ -550,6 +704,7 @@ export const App: React.FC = () => {
     const maxCycles = settings.timer.cycles || 4;
     const normCycle = rawCycle >= maxCycles && phase !== 'long' ? 0 : rawCycle;
     return {
+      mode: settings.timer.mode,
       status,
       phase,
       remainingMs: rem,
@@ -568,6 +723,51 @@ export const App: React.FC = () => {
   const cloudLoadedUserRef = useRef<string | null>(null);
   const settingsSaveTimerRef = useRef<any>(null);
   const dirtyDomainsRef = useRef<Set<CloudSyncDomain>>(new Set());
+  const offlineFlushInFlightRef = useRef<Promise<boolean> | null>(null);
+
+  // Add Toast helper
+  const addToast = useCallback(
+    (msg: string, type: 'err' | '' = '', action?: { label: string; fn: () => void }) => {
+      const id = uid('toast');
+      setToasts(prev => [...prev.slice(-2), { id, msg, type, action }]);
+      setTimeout(() => {
+        setToasts(prev => prev.filter(item => item.id !== id));
+      }, type === 'err' ? 6500 : 4500);
+    },
+    []
+  );
+
+  const commitSessions = useCallback(
+    (
+      nextSessions: Session[],
+      options?: { trackDeletions?: boolean; clearedAll?: boolean }
+    ): Session[] => {
+      const prevSessions = sessionsRef.current;
+      const sorted = [...nextSessions].sort(
+        (a, b) => (Number(b.end) || 0) - (Number(a.end) || 0) || (Number(b.start) || 0) - (Number(a.start) || 0)
+      );
+      let removedIds: string[] = [];
+      if (options?.trackDeletions) {
+        const nextIdSet = new Set(sorted.map(s => s.id));
+        removedIds = prevSessions.filter(s => !nextIdSet.has(s.id)).map(s => s.id);
+      }
+      const clearedAt = options?.clearedAll ? Date.now() : undefined;
+
+      sessionsRef.current = sorted;
+      setSessions(sorted);
+      Store.saveSessions(sorted, {
+        deletedIds: removedIds,
+        ...(clearedAt ? { resetClearedAt: clearedAt } : {}),
+      });
+
+      const uidStr = auth.currentUser?.uid;
+      if (uidStr && (removedIds.length > 0 || clearedAt)) {
+        recordDeletedSessionTombstones(uidStr, removedIds, clearedAt);
+      }
+      return sorted;
+    },
+    []
+  );
 
   const buildPomodoroSnapshot = useCallback(
     (s: Settings, tState: TimerState, focusStats?: Record<string, any>) => ({
@@ -585,15 +785,21 @@ export const App: React.FC = () => {
   const queueOrPushDomains = useCallback((patch: CloudDomainPatch) => {
     const user = auth.currentUser;
     if (!user) return;
-    if (cloudLoadedUserRef.current === user.uid) {
-      pushCloudDomains(user.uid, patch);
+    const keys = (Object.keys(patch) as (keyof CloudDomainPatch)[]).filter(
+      k => patch[k] !== undefined
+    ) as CloudSyncDomain[];
+    if (keys.length === 0) return;
+
+    // Persist dirty domains in durable outbox immediately so reload or disconnect cannot drop them.
+    markOfflineOutboxDomains(user.uid, keys);
+
+    if (cloudLoadedUserRef.current === user.uid && isBrowserOnline()) {
+      void pushCloudDomains(user.uid, patch);
       return;
     }
-    (Object.keys(patch) as (keyof CloudDomainPatch)[]).forEach(k => {
-      if (patch[k] !== undefined) {
-        dirtyDomainsRef.current.add(k as CloudSyncDomain);
-      }
-    });
+
+    keys.forEach(k => dirtyDomainsRef.current.add(k));
+    refreshOfflineSyncStatus(user.uid);
   }, []);
 
   const handleUpdateDopamineStats = useCallback(
@@ -606,6 +812,260 @@ export const App: React.FC = () => {
     [queueOrPushDomains]
   );
 
+  const buildPatchForDomains = useCallback(
+    (
+      domains: CloudSyncDomain[],
+      overrides?: {
+        sessions?: Session[];
+        focusStats?: Record<string, any>;
+        tasks?: Task[];
+        todos?: TodoItem[];
+      }
+    ): CloudDomainPatch => {
+      const patch: CloudDomainPatch = {};
+      const effSessions = overrides?.sessions ?? sessionsRef.current;
+      const effStats = overrides?.focusStats ?? Store.loadFocusStats();
+      const effTasks = overrides?.tasks ?? tasksRef.current;
+      const effTodos = overrides?.todos ?? todosRef.current;
+
+      for (const domain of domains) {
+        if (domain === 'settings') patch.settings = settingsRef.current;
+        if (domain === 'savedLinks') patch.savedLinks = getSavedLinks();
+        if (domain === 'tasks') patch.tasks = effTasks;
+        if (domain === 'todos') patch.todos = effTodos;
+        if (domain === 'todoPrefs') patch.todoPrefs = todoPrefsRef.current;
+        if (domain === 'history') patch.history = { sessions: effSessions };
+        if (domain === 'notes') patch.notes = notesRef.current;
+        if (domain === 'presets') patch.presets = presetsRef.current;
+        if (domain === 'timer') patch.timer = timerRef.current;
+        if (domain === 'pomodoro') {
+          patch.pomodoro = buildPomodoroSnapshot(
+            settingsRef.current,
+            timerRef.current,
+            effStats
+          );
+        }
+        if (domain === 'dopamine') patch.dopamine = dopamineStatsRef.current;
+        if (domain === 'displayName') {
+          patch.displayName =
+            settingsRef.current.name?.trim() ||
+            auth.currentUser?.displayName?.trim() ||
+            undefined;
+        }
+      }
+      return patch;
+    },
+    [buildPomodoroSnapshot]
+  );
+
+  const flushOfflineOutboxToCloud = useCallback(
+    async (userId: string, opts?: { notifyOnSuccess?: boolean }): Promise<boolean> => {
+      if (!userId || !auth.currentUser || auth.currentUser.uid !== userId) return false;
+      if (!isBrowserOnline()) {
+        refreshOfflineSyncStatus(userId);
+        return false;
+      }
+      if (offlineFlushInFlightRef.current) {
+        return offlineFlushInFlightRef.current;
+      }
+
+      const run = (async () => {
+        const outbox = loadUserOfflineOutbox(userId);
+        const queuedMem = Array.from(dirtyDomainsRef.current);
+        dirtyDomainsRef.current.clear();
+
+        const domainSet = new Set<CloudSyncDomain>([
+          ...(outbox.dirtyDomains as CloudSyncDomain[]),
+          ...queuedMem,
+        ]);
+
+        const totalPendingBefore =
+          domainSet.size +
+          outbox.pendingBountyEarns.length +
+          (outbox.pendingProfileSync ? 1 : 0);
+        if (totalPendingBefore === 0) {
+          refreshOfflineSyncStatus(userId);
+          return true;
+        }
+
+        updateSyncStatus({
+          status: 'syncing',
+          isOnline: true,
+          pendingCount: totalPendingBefore,
+          lastError: null,
+        });
+
+        // Merge with latest server document so offline changes combine safely with other devices
+        let mergedSessions = sessionsRef.current;
+        let mergedStats = Store.loadFocusStats();
+        let mergedTasks = tasksRef.current;
+        let mergedTodos = todosRef.current;
+
+        try {
+          const remoteRes = await fetchUserCloudData(userId);
+          if (remoteRes.exists && remoteRes.data) {
+            const remoteSessions = Array.isArray(remoteRes.data.history?.sessions)
+              ? remoteRes.data.history!.sessions!
+              : [];
+            const sessionMerge = mergeFocusSessions(sessionsRef.current, remoteSessions, {
+              deletedIds: outbox.deletedSessionIds,
+              clearedAt: outbox.clearedAt,
+            });
+            mergedSessions = sessionMerge.merged;
+            commitSessions(mergedSessions);
+            if (sessionMerge.localHadExtras) {
+              domainSet.add('history');
+              domainSet.add('pomodoro');
+            }
+
+            mergedStats = mergeFocusStats(
+              Store.loadFocusStats(),
+              remoteRes.data.pomodoro?.focusStats || {},
+              mergedSessions
+            );
+            Store.saveFocusStats(mergedStats);
+            setStatsVersion(v => v + 1);
+
+            if (Array.isArray(remoteRes.data.tasks)) {
+              mergedTasks = mergeTasksByUpdatedAt(tasksRef.current, remoteRes.data.tasks);
+              setTasks(mergedTasks);
+              Store.saveTaskItems(mergedTasks);
+            }
+            if (Array.isArray(remoteRes.data.todos)) {
+              mergedTodos = mergeTodosByUpdatedAt(todosRef.current, remoteRes.data.todos);
+              setTodos(mergedTodos);
+              Store.saveTodos(mergedTodos);
+            }
+          }
+        } catch {
+          // Proceed with local state push if fetch failed transiently
+        }
+
+        let allOk = true;
+        const domainsToPush = Array.from(domainSet);
+        if (domainsToPush.length > 0) {
+          const patch = buildPatchForDomains(domainsToPush, {
+            sessions: mergedSessions,
+            focusStats: mergedStats,
+            tasks: mergedTasks,
+            todos: mergedTodos,
+          });
+          const pushed = await pushCloudDomains(userId, patch);
+          if (!pushed) allOk = false;
+        }
+
+        // Replay queued offline Bounty earn transactions safely
+        const latestOutbox = loadUserOfflineOutbox(userId);
+        if (latestOutbox.pendingBountyEarns.length > 0) {
+          try {
+            const currentS = settingsRef.current;
+            const goal = currentS.timer.streakGoal;
+            const statsAfter = computeStats(mergedSessions, mergedTasks, goal);
+            const localMeta = loadLocalProfileMeta();
+            const profAfter = computeProfileStats(
+              mergedSessions,
+              statsAfter.currentStreak,
+              goal,
+              localMeta.highestLevel
+            );
+            const displayName =
+              currentS.name?.trim() ||
+              auth.currentUser?.displayName?.trim() ||
+              auth.currentUser?.email?.split('@')[0] ||
+              'Peakus Scholar';
+
+            const bountyRes = await reconcileOfflineBountyInFirestore({
+              events: latestOutbox.pendingBountyEarns,
+              profileInput: {
+                displayName,
+                bio: localMeta.bio,
+                avatarEmoji: localMeta.avatarEmoji,
+                avatarPhotoUrl: localMeta.avatarPhotoUrl,
+                level: profAfter.level,
+                highestLevel: Math.max(profAfter.highestLevel, localMeta.highestLevel),
+                rawFocusHours: profAfter.rawFocusHours,
+                hardcorePercent: profAfter.hardcorePercent,
+                streakDays: statsAfter.currentStreak,
+                sessionsCount: profAfter.sessionsCount,
+              },
+            });
+            if (bountyRes) {
+              clearProcessedOfflineBountyEarns(userId, bountyRes.appliedIds);
+              setBountyRecord(bountyRes.record);
+            }
+          } catch {
+            allOk = false;
+          }
+        }
+
+        if (loadUserOfflineOutbox(userId).pendingProfileSync) {
+          try {
+            const currentS = settingsRef.current;
+            const goal = currentS.timer.streakGoal;
+            const statsAfter = computeStats(mergedSessions, mergedTasks, goal);
+            const localMeta = loadLocalProfileMeta();
+            const profAfter = computeProfileStats(
+              mergedSessions,
+              statsAfter.currentStreak,
+              goal,
+              localMeta.highestLevel
+            );
+            const displayName =
+              currentS.name?.trim() ||
+              auth.currentUser?.displayName?.trim() ||
+              auth.currentUser?.email?.split('@')[0] ||
+              'Peakus Scholar';
+            await syncMyPublicProfile({
+              displayName,
+              bio: localMeta.bio,
+              avatarEmoji: localMeta.avatarEmoji,
+              avatarPhotoUrl: localMeta.avatarPhotoUrl,
+              level: profAfter.level,
+              highestLevel: Math.max(profAfter.highestLevel, localMeta.highestLevel),
+              rawFocusHours: profAfter.rawFocusHours,
+              hardcorePercent: profAfter.hardcorePercent,
+              streakDays: statsAfter.currentStreak,
+              sessionsCount: profAfter.sessionsCount,
+            });
+            setOfflineProfileSyncPending(userId, false);
+          } catch {
+            allOk = false;
+          }
+        }
+
+        refreshOfflineSyncStatus(userId);
+        if (allOk && totalPendingBefore > 0) {
+          updateSyncStatus({
+            status: 'synced',
+            isOnline: true,
+            lastSyncedAt: Date.now(),
+            lastError: null,
+            pendingCount: getUserOutboxPendingCount(userId),
+          });
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(
+              new CustomEvent('peakus:offline-synced', {
+                detail: { count: totalPendingBefore },
+              })
+            );
+          }
+          if (opts?.notifyOnSuccess) {
+            addToast('Back online — synced cached stats & sessions to cloud ✓');
+          }
+        }
+        return allOk;
+      })();
+
+      offlineFlushInFlightRef.current = run;
+      try {
+        return await run;
+      } finally {
+        offlineFlushInFlightRef.current = null;
+      }
+    },
+    [addToast, buildPatchForDomains, commitSessions]
+  );
+
   const handleForceSync = useCallback(async (): Promise<boolean> => {
     const user = auth.currentUser;
     if (!user) return false;
@@ -613,6 +1073,8 @@ export const App: React.FC = () => {
       clearTimeout(settingsSaveTimerRef.current);
       settingsSaveTimerRef.current = null;
     }
+    // First flush & merge any pending offline outbox items cleanly
+    await flushOfflineOutboxToCloud(user.uid, { notifyOnSuccess: false });
     return pushAllToCloud(user.uid, settingsRef.current, timerRef.current, {
       customHistory: { sessions: sessionsRef.current },
       customTasks: tasksRef.current,
@@ -624,19 +1086,7 @@ export const App: React.FC = () => {
       customFocusStats: Store.loadFocusStats(),
       customDopamine: dopamineStatsRef.current,
     });
-  }, []);
-
-  // Add Toast helper
-  const addToast = useCallback(
-    (msg: string, type: 'err' | '' = '', action?: { label: string; fn: () => void }) => {
-      const id = uid('toast');
-      setToasts(prev => [...prev.slice(-2), { id, msg, type, action }]);
-      setTimeout(() => {
-        setToasts(prev => prev.filter(item => item.id !== id));
-      }, type === 'err' ? 6500 : 4500);
-    },
-    []
-  );
+  }, [flushOfflineOutboxToCloud]);
 
   // Ask Confirm helper
   const askConfirm = useCallback(
@@ -718,19 +1168,54 @@ export const App: React.FC = () => {
         Store.saveTaskItems(nextTasks);
       },
       onRemoteHistory: nextSessions => {
-        setSessions(nextSessions);
-        Store.saveSessions(nextSessions);
+        const uidStr = auth.currentUser?.uid;
+        const outbox = uidStr ? loadUserOfflineOutbox(uidStr) : null;
+        const { merged } = mergeFocusSessions(
+          sessionsRef.current,
+          Array.isArray(nextSessions) ? nextSessions : [],
+          outbox
+            ? { deletedIds: outbox.deletedSessionIds, clearedAt: outbox.clearedAt }
+            : undefined
+        );
+        commitSessions(merged);
       },
       onRemoteNotes: () => {},
     });
     sync.start();
-  }, []);
+  }, [commitSessions]);
 
-  // Firebase Firestore Connection Test and Realtime Cloud Sync
+  // Firebase Firestore Connection Test, Offline Outbox Reconnect Flush & Realtime Cloud Sync
   useEffect(() => {
-    testConnection().catch(() => {});
+    if (isBrowserOnline()) {
+      testConnection().catch(() => {});
+    }
 
     let unsubCloud: (() => void) | null = null;
+
+    const handleNetworkOnline = () => {
+      const uidStr = auth.currentUser?.uid;
+      refreshOfflineSyncStatus(uidStr);
+      if (uidStr) {
+        void flushOfflineOutboxToCloud(uidStr, { notifyOnSuccess: true });
+      }
+    };
+
+    const handleNetworkOffline = () => {
+      refreshOfflineSyncStatus(auth.currentUser?.uid);
+    };
+
+    const handleVisibilityReconnect = () => {
+      if (!document.hidden && isBrowserOnline() && auth.currentUser?.uid) {
+        const uidStr = auth.currentUser.uid;
+        if (getUserOutboxPendingCount(uidStr) > 0) {
+          void flushOfflineOutboxToCloud(uidStr, { notifyOnSuccess: true });
+        }
+      }
+    };
+
+    window.addEventListener('online', handleNetworkOnline);
+    window.addEventListener('offline', handleNetworkOffline);
+    document.addEventListener('visibilitychange', handleVisibilityReconnect);
 
     const unsubAuth = onAuthStateChanged(auth, async user => {
       if (unsubCloud) {
@@ -752,6 +1237,7 @@ export const App: React.FC = () => {
           setTodos([]);
           setTodoPrefs(DEFAULT_TODO_PREFS);
           setDopamineStats({ ...DEFAULT_DOPAMINE_STATS });
+          setBountyRecord(null);
           setNotes('');
           setPresets(DEFAULT_PRESETS);
           sessionsRef.current = [];
@@ -762,6 +1248,7 @@ export const App: React.FC = () => {
         setCurrentUser(null);
         setAuthChecking(false);
         cloudLoadedUserRef.current = null;
+        refreshOfflineSyncStatus(null);
         return;
       }
 
@@ -779,26 +1266,92 @@ export const App: React.FC = () => {
         setTodos([]);
         setTodoPrefs(DEFAULT_TODO_PREFS);
         setDopamineStats({ ...DEFAULT_DOPAMINE_STATS });
+        setBountyRecord(null);
         setNotes('');
         setPresets(DEFAULT_PRESETS);
         sessionsRef.current = [];
       }
 
       setCurrentUser(user);
+      refreshOfflineSyncStatus(user.uid);
 
-      // Verify if user already has data in Firestore; only initialize on confirmed missing doc (never on read error)
+      // Verify if user already has data in Firestore; only initialize on confirmed missing doc (never when offline/errored)
+      let fetchedCloudData: Awaited<ReturnType<typeof fetchUserCloudData>> | null = null;
       try {
-        const cloudRes = await fetchUserCloudData(user.uid);
-        if (cloudRes.error) {
-          addToast('Unable to fetch cloud workspace right now. Retrying in background...', 'err');
-        } else if (!cloudRes.exists) {
-          await initializeNewUserCloud(user.uid);
+        if (isBrowserOnline()) {
+          const cloudRes = await fetchUserCloudData(user.uid);
+          fetchedCloudData = cloudRes;
+          if (cloudRes.error && isBrowserOnline()) {
+            addToast('Unable to fetch cloud workspace right now. Cached offline workspace active.', 'err');
+          } else if (!cloudRes.exists && !cloudRes.error) {
+            await initializeNewUserCloud(user.uid);
+          }
         }
       } catch (err) {
         console.warn('Initial cloud check:', err);
       }
 
-      // Subscribe to remote changes (Cloud is sole source of truth; per-domain echo guard protects local edits)
+      // Run Bounty SEED + DECAY transaction on app open BEFORE anything else (only if online)
+      try {
+        const bootOutbox = loadUserOfflineOutbox(user.uid);
+        const cloudSessions = mergeFocusSessions(
+          sessionsRef.current,
+          Array.isArray(fetchedCloudData?.data?.history?.sessions)
+            ? fetchedCloudData!.data!.history!.sessions!
+            : [],
+          {
+            deletedIds: bootOutbox.deletedSessionIds,
+            clearedAt: bootOutbox.clearedAt,
+          }
+        ).merged;
+        const cloudGoal =
+          fetchedCloudData?.data?.settings?.timer?.streakGoal ??
+          settingsRef.current.timer.streakGoal;
+        const cloudName =
+          fetchedCloudData?.data?.displayName ||
+          fetchedCloudData?.data?.settings?.name ||
+          settingsRef.current.name?.trim() ||
+          user.displayName?.trim() ||
+          user.email?.split('@')[0] ||
+          'Peakus Scholar';
+        const bootStats = computeStats(cloudSessions, tasksRef.current, cloudGoal);
+        const localMeta = loadLocalProfileMeta();
+        const bootProfile = computeProfileStats(
+          cloudSessions,
+          bootStats.currentStreak,
+          cloudGoal,
+          localMeta.highestLevel
+        );
+        if (isBrowserOnline()) {
+          const bountyRes = await seedAndDecayBountyInFirestore({
+            displayName: cloudName,
+            bio: localMeta.bio,
+            avatarEmoji: localMeta.avatarEmoji,
+            avatarPhotoUrl: localMeta.avatarPhotoUrl,
+            level: bootProfile.level,
+            highestLevel: Math.max(bootProfile.highestLevel, localMeta.highestLevel),
+            rawFocusHours: bootProfile.rawFocusHours,
+            hardcorePercent: bootProfile.hardcorePercent,
+            streakDays: bootStats.currentStreak,
+            sessionsCount: bootProfile.sessionsCount,
+          });
+          if (bountyRes) {
+            setBountyRecord(bountyRes.decay.record);
+            if (bountyRes.decay.decayed && bountyRes.decay.droppedAmount > 0) {
+              addToast(
+                `Bounty dropped -฿${bountyRes.decay.droppedAmount.toLocaleString('en-US')}. The Marines are bored of you.`,
+                'err'
+              );
+            } else if (bountyRes.decay.freezeConsumed) {
+              addToast('🧊 Weekly Streak Freeze used! Bounty & streak protected.');
+            }
+          }
+        }
+      } catch (err) {
+        console.warn('Initial bounty seed/decay check:', err);
+      }
+
+      // Subscribe to remote changes with lossless session/stats merging & persistent outbox guards
       unsubCloud = subscribeToCloud(
         user.uid,
         {
@@ -806,36 +1359,26 @@ export const App: React.FC = () => {
             const wasLoaded = cloudLoadedUserRef.current === user.uid;
             cloudLoadedUserRef.current = user.uid;
             setAuthChecking(false);
-            if (!wasLoaded && dirtyDomainsRef.current.size > 0) {
-              const queued = Array.from(dirtyDomainsRef.current);
-              dirtyDomainsRef.current.clear();
-              const pendingPatch: CloudDomainPatch = {};
-              for (const domain of queued) {
-                if (domain === 'settings') pendingPatch.settings = settingsRef.current;
-                if (domain === 'savedLinks') pendingPatch.savedLinks = getSavedLinks();
-                if (domain === 'tasks') pendingPatch.tasks = tasksRef.current;
-                if (domain === 'todos') pendingPatch.todos = todosRef.current;
-                if (domain === 'todoPrefs') pendingPatch.todoPrefs = todoPrefsRef.current;
-                if (domain === 'history') pendingPatch.history = { sessions: sessionsRef.current };
-                if (domain === 'notes') pendingPatch.notes = notesRef.current;
-                if (domain === 'presets') pendingPatch.presets = presetsRef.current;
-                if (domain === 'timer') pendingPatch.timer = timerRef.current;
-                if (domain === 'pomodoro') {
-                  pendingPatch.pomodoro = buildPomodoroSnapshot(settingsRef.current, timerRef.current);
-                }
-                if (domain === 'dopamine') {
-                  pendingPatch.dopamine = dopamineStatsRef.current;
-                }
-              }
-              pushCloudDomains(user.uid, pendingPatch);
+            if (isBrowserOnline() && (!wasLoaded || getUserOutboxPendingCount(user.uid) > 0 || dirtyDomainsRef.current.size > 0)) {
+              void flushOfflineOutboxToCloud(user.uid, {
+                notifyOnSuccess: !wasLoaded && getUserOutboxPendingCount(user.uid) > 0,
+              });
             }
           },
           onError: () => {
             setAuthChecking(false);
-            addToast('Cloud sync listener interrupted. Changes will retry automatically.', 'err');
+            refreshOfflineSyncStatus(user.uid);
+            if (isBrowserOnline()) {
+              addToast('Cloud sync listener interrupted. Changes stay saved locally and retry automatically.', 'err');
+            }
           },
           onSettings: (remoteSettings, hadOfflineBg) => {
-            if (dirtyDomainsRef.current.has('settings')) return;
+            if (
+              dirtyDomainsRef.current.has('settings') ||
+              hasOfflineOutboxDomain(user.uid, 'settings')
+            ) {
+              return;
+            }
             const mergedRemote = mergeRemoteSettingsWithLocalUploads(
               remoteSettings,
               settingsRef.current
@@ -853,35 +1396,89 @@ export const App: React.FC = () => {
             }
           },
           onSavedLinks: remoteLinks => {
-            if (dirtyDomainsRef.current.has('savedLinks')) return;
+            if (
+              dirtyDomainsRef.current.has('savedLinks') ||
+              hasOfflineOutboxDomain(user.uid, 'savedLinks')
+            ) {
+              return;
+            }
             if (Array.isArray(remoteLinks)) {
               setAllSavedLinks(remoteLinks, false);
             }
           },
           onTasks: remoteTasks => {
-            if (dirtyDomainsRef.current.has('tasks')) return;
             const userTasks = Array.isArray(remoteTasks) ? remoteTasks : [];
+            if (
+              dirtyDomainsRef.current.has('tasks') ||
+              hasOfflineOutboxDomain(user.uid, 'tasks')
+            ) {
+              const merged = mergeTasksByUpdatedAt(tasksRef.current, userTasks);
+              setTasks(merged);
+              Store.saveTaskItems(merged);
+              return;
+            }
             setTasks(userTasks);
             Store.saveTaskItems(userTasks);
           },
           onTodos: remoteTodos => {
-            if (dirtyDomainsRef.current.has('todos')) return;
+            if (
+              dirtyDomainsRef.current.has('todos') ||
+              hasOfflineOutboxDomain(user.uid, 'todos')
+            ) {
+              const merged = mergeTodosByUpdatedAt(todosRef.current, remoteTodos);
+              setTodos(merged);
+              Store.saveTodos(merged);
+              return;
+            }
             setTodos(remoteTodos);
             Store.saveTodos(remoteTodos);
           },
           onTodoPrefs: remotePrefs => {
-            if (dirtyDomainsRef.current.has('todoPrefs')) return;
+            if (
+              dirtyDomainsRef.current.has('todoPrefs') ||
+              hasOfflineOutboxDomain(user.uid, 'todoPrefs')
+            ) {
+              return;
+            }
             setTodoPrefs(remotePrefs);
             Store.saveTodoPrefs(remotePrefs);
           },
           onHistory: remoteSessions => {
-            if (dirtyDomainsRef.current.has('history')) return;
-            const userSessions = Array.isArray(remoteSessions) ? remoteSessions : [];
-            setSessions(userSessions);
-            Store.saveSessions(userSessions);
+            // NEVER blindly overwrite local focus sessions with remote snapshots:
+            // deterministically union-merge local & remote so recent or offline sessions never vanish.
+            const outbox = loadUserOfflineOutbox(user.uid);
+            const incoming = Array.isArray(remoteSessions) ? remoteSessions : [];
+            const { merged, localHadExtras } = mergeFocusSessions(
+              sessionsRef.current,
+              incoming,
+              {
+                deletedIds: outbox.deletedSessionIds,
+                clearedAt: outbox.clearedAt,
+              }
+            );
+            commitSessions(merged);
+
+            if (localHadExtras) {
+              markOfflineOutboxDomains(user.uid, ['history', 'pomodoro']);
+              if (cloudLoadedUserRef.current === user.uid && isBrowserOnline()) {
+                void pushCloudDomains(user.uid, {
+                  history: { sessions: merged },
+                  pomodoro: buildPomodoroSnapshot(
+                    settingsRef.current,
+                    timerRef.current,
+                    mergeFocusStats(Store.loadFocusStats(), {}, merged)
+                  ),
+                });
+              }
+            }
           },
           onPausedTimer: remoteTimer => {
-            if (dirtyDomainsRef.current.has('timer')) return;
+            if (
+              dirtyDomainsRef.current.has('timer') ||
+              hasOfflineOutboxDomain(user.uid, 'timer')
+            ) {
+              return;
+            }
             // Apply paused remote timer only if local timer is not actively running
             if (remoteTimer && timerRef.current.status !== 'running') {
               setTimerState(prev => ({
@@ -895,13 +1492,20 @@ export const App: React.FC = () => {
             }
           },
           onPomodoro: remotePomodoro => {
-            if (dirtyDomainsRef.current.has('pomodoro')) return;
             if (remotePomodoro) {
-              if (remotePomodoro.focusStats) {
-                Store.saveFocusStats(remotePomodoro.focusStats);
-                setStatsVersion(v => v + 1);
-              }
-              if (typeof remotePomodoro.cycleTally === 'number' && timerRef.current.status !== 'running') {
+              const mergedStats = mergeFocusStats(
+                Store.loadFocusStats(),
+                remotePomodoro.focusStats || {},
+                sessionsRef.current
+              );
+              Store.saveFocusStats(mergedStats);
+              setStatsVersion(v => v + 1);
+              if (
+                !dirtyDomainsRef.current.has('pomodoro') &&
+                !hasOfflineOutboxDomain(user.uid, 'pomodoro') &&
+                typeof remotePomodoro.cycleTally === 'number' &&
+                timerRef.current.status !== 'running'
+              ) {
                 setTimerState(prev => ({
                   ...prev,
                   cycle: remotePomodoro.cycleTally,
@@ -910,26 +1514,46 @@ export const App: React.FC = () => {
             }
           },
           onDopamine: remoteDopamine => {
-            if (dirtyDomainsRef.current.has('dopamine')) return;
+            if (
+              dirtyDomainsRef.current.has('dopamine') ||
+              hasOfflineOutboxDomain(user.uid, 'dopamine')
+            ) {
+              return;
+            }
             const clean = sanitizeDopamineStats(remoteDopamine);
             setDopamineStats(clean);
             Store.saveDopamineStats(clean);
           },
           onNotes: remoteNotes => {
-            if (dirtyDomainsRef.current.has('notes')) return;
+            if (
+              dirtyDomainsRef.current.has('notes') ||
+              hasOfflineOutboxDomain(user.uid, 'notes')
+            ) {
+              return;
+            }
             if (typeof remoteNotes === 'string') {
               setNotes(remoteNotes);
               Store.saveNotes(remoteNotes);
             }
           },
           onPresets: remotePresets => {
-            if (dirtyDomainsRef.current.has('presets')) return;
+            if (
+              dirtyDomainsRef.current.has('presets') ||
+              hasOfflineOutboxDomain(user.uid, 'presets')
+            ) {
+              return;
+            }
             if (Array.isArray(remotePresets) && remotePresets.length > 0) {
               setPresets(remotePresets);
             }
           },
           onDisplayName: remoteName => {
-            if (dirtyDomainsRef.current.has('displayName')) return;
+            if (
+              dirtyDomainsRef.current.has('displayName') ||
+              hasOfflineOutboxDomain(user.uid, 'displayName')
+            ) {
+              return;
+            }
             if (typeof remoteName === 'string' && remoteName.trim()) {
               setSettings(prev => {
                 if (prev.name === remoteName) return prev;
@@ -954,15 +1578,58 @@ export const App: React.FC = () => {
     return () => {
       if (unsubCloud) unsubCloud();
       unsubAuth();
+      window.removeEventListener('online', handleNetworkOnline);
+      window.removeEventListener('offline', handleNetworkOffline);
+      document.removeEventListener('visibilitychange', handleVisibilityReconnect);
       window.removeEventListener('peakus:saved-links-updated', handleSavedLinksChanged);
     };
-  }, [addToast, buildPomodoroSnapshot, queueOrPushDomains]);
+  }, [addToast, buildPomodoroSnapshot, commitSessions, flushOfflineOutboxToCloud, queueOrPushDomains]);
+
+  // Bounty event sync + local/offline app-open SEED & DECAY (runs before anything else)
+  useEffect(() => {
+    const onBountyUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<BountyRecord>).detail;
+      if (detail) setBountyRecord(detail);
+    };
+    window.addEventListener('peakus:bounty-updated', onBountyUpdated);
+
+    if (!bountyDecayBootedRef.current && (isLocalPreviewBypass || (!auth.currentUser && loadLocalBountyRecord() !== null))) {
+      bountyDecayBootedRef.current = true;
+      const bootSessions = sessionsRef.current;
+      const bootGoal = settingsRef.current.timer.streakGoal;
+      const bootStats = computeStats(bootSessions, tasksRef.current, bootGoal);
+      const localMeta = loadLocalProfileMeta();
+      const bootProfile = computeProfileStats(
+        bootSessions,
+        bootStats.currentStreak,
+        bootGoal,
+        localMeta.highestLevel
+      );
+      const localRes = applyLocalBountySeedAndDecay({
+        level: bootProfile.level,
+        totalFocusHours: bootProfile.rawFocusHours,
+      });
+      setBountyRecord(localRes.decay.record);
+      if (localRes.decay.decayed && localRes.decay.droppedAmount > 0) {
+        addToast(
+          `Bounty dropped -฿${localRes.decay.droppedAmount.toLocaleString('en-US')}. The Marines are bored of you.`,
+          'err'
+        );
+      } else if (localRes.decay.freezeConsumed) {
+        addToast('🧊 Weekly Streak Freeze used! Bounty & streak protected.');
+      }
+    }
+
+    return () => {
+      window.removeEventListener('peakus:bounty-updated', onBountyUpdated);
+    };
+  }, [addToast, isLocalPreviewBypass]);
 
   // Launch Notification on App Open
   useEffect(() => {
     const timer = setTimeout(() => {
       addToast(
-        '🚀 PEAKUS v1.0 is live — Season 1 Levels, Flex Profiles, Study Rooms & Spaces are ready! ✨'
+        '🚀 PEAKUS v1.0 is live — Wanted Bounties, Season Levels, Study Rooms & Spaces are ready! ✨'
       );
     }, 900);
     return () => clearTimeout(timer);
@@ -970,14 +1637,33 @@ export const App: React.FC = () => {
 
   // Update Document Title
   useEffect(() => {
+    const effectiveNowMode = isEffectiveNowMode(settings.clock.nowMode, activeRoom?.nowMode);
     if (timerState.status === 'running') {
-      const rem = fmtClock(timerState.remainingMs);
       const act = activeTask ? activeTask.title : settings.timer.label || 'Focus';
-      document.title = `${rem} • ${act} • Peakus`;
+      const timeStr = effectiveNowMode
+        ? NOW_DISPLAY_TEXT
+        : timerState.mode === 'infinite'
+        ? `∞ ${formatCountUpClock(computeInfiniteElapsedMs(timerState, Date.now()))}`
+        : fmtClock(timerState.remainingMs);
+      document.title = `${timeStr} • ${act} • Peakus`;
+    } else if (effectiveNowMode) {
+      document.title = `${NOW_DISPLAY_TEXT} • Peakus`;
     } else {
       document.title = 'Peakus - max your focus';
     }
-  }, [timerState.status, timerState.remainingMs, activeTask, settings.timer.label]);
+  }, [
+    timerState.status,
+    timerState.remainingMs,
+    timerState.elapsedMs,
+    timerState.mode,
+    timerState.runStart,
+    timerState.runs,
+    infiniteTick,
+    activeTask,
+    settings.timer.label,
+    settings.clock.nowMode,
+    activeRoom?.nowMode,
+  ]);
 
   // Calculate Streak using tested Stats Engine
   // Calculate Stats using tested Stats Engine
@@ -985,31 +1671,13 @@ export const App: React.FC = () => {
     void statsVersion;
     return computeStats(sessions, tasks, settings.timer.streakGoal);
   }, [sessions, tasks, settings.timer.streakGoal, statsVersion]);
-  const streakCount = computedStats.currentStreak;
-
-  const seasonLevel = React.useMemo(() => {
-    void statsVersion;
-    return computeSeasonLevel(sessions, settings.timer.streakGoal);
-  }, [sessions, settings.timer.streakGoal, statsVersion]);
-  const seasonLevelRef = useRef(seasonLevel);
-  seasonLevelRef.current = seasonLevel;
-
-  // Notify user if breaking daily streaks recently deducted Season levels
-  useEffect(() => {
-    const p = seasonLevel.streakPenaltyLevels;
-    if (p <= 0) return;
-    try {
-      const key = 'peakus.last_streak_penalty';
-      const prev = Number(localStorage.getItem(key) || '0');
-      if (p > prev) {
-        localStorage.setItem(key, String(p));
-        addToast(
-          `⚠️ Streak lost! Subtracted -${p} Season Level${p > 1 ? 's' : ''} (max -5 penalty). Lock back in!`,
-          'err'
-        );
-      }
-    } catch {}
-  }, [seasonLevel.streakPenaltyLevels, addToast]);
+  const computedStatsRef = useRef(computedStats);
+  computedStatsRef.current = computedStats;
+  const rawStreakCount = computedStats.currentStreak;
+  const streakCount =
+    bountyRecord?.streakResetDate === toLocalDateKey() && computedStats.todayFocusMs === 0
+      ? 0
+      : rawStreakCount;
 
   const [profileMetaVersion, setProfileMetaVersion] = useState(0);
   useEffect(() => {
@@ -1036,6 +1704,8 @@ export const App: React.FC = () => {
       localMeta.highestLevel
     );
   }, [sessions, streakCount, settings.timer.streakGoal, profileMetaVersion]);
+  const profileFlexStatsRef = useRef(profileFlexStats);
+  profileFlexStatsRef.current = profileFlexStats;
 
   useEffect(() => {
     const localMeta = loadLocalProfileMeta();
@@ -1047,6 +1717,11 @@ export const App: React.FC = () => {
   const profileSnapshot = React.useMemo<RoomMemberProfileSnapshot>(() => {
     void profileMetaVersion;
     const localMeta = loadLocalProfileMeta();
+    const fallbackSeed = computeSeedBounty(profileFlexStats.level, profileFlexStats.rawFocusHours);
+    const bounty = bountyRecord?.bounty ?? fallbackSeed;
+    const peakBounty = Math.max(bounty, bountyRecord?.peakBounty ?? bounty);
+    const bountyTier =
+      bountyRecord?.bountyTier ?? getBountyTier(bounty, profileFlexStats.rawFocusHours);
     return {
       highestLevel: Math.max(profileFlexStats.highestLevel, localMeta.highestLevel),
       bio: localMeta.bio,
@@ -1055,14 +1730,111 @@ export const App: React.FC = () => {
       totalFocusHours: profileFlexStats.rawFocusHours,
       hardcorePercent: profileFlexStats.hardcorePercent,
       streakDays: profileFlexStats.streakDays,
+      bounty,
+      peakBounty,
+      bountyTier,
     };
-  }, [profileFlexStats, profileMetaVersion]);
+  }, [profileFlexStats, profileMetaVersion, bountyRecord]);
   const profileSnapshotRef = useRef(profileSnapshot);
   profileSnapshotRef.current = profileSnapshot;
+
+  const bountyTierProgress = React.useMemo(
+    () =>
+      getNextBountyTierProgress(
+        profileSnapshot.bounty ?? 100000,
+        profileFlexStats.rawFocusHours
+      ),
+    [profileSnapshot.bounty, profileFlexStats.rawFocusHours]
+  );
+
+  const awardBountyForFocusSession = useCallback(
+    async (durationMs: number, isHardcore: boolean, nextSessions: Session[]) => {
+      const minutes = Math.max(0.01, durationMs / 60000);
+      const currentS = settingsRef.current;
+      const goal = currentS.timer.streakGoal;
+      const nextStats = computeStats(nextSessions, tasksRef.current, goal);
+      const localMeta = loadLocalProfileMeta();
+      const nextProfile = computeProfileStats(
+        nextSessions,
+        nextStats.currentStreak,
+        goal,
+        localMeta.highestLevel
+      );
+      const displayName =
+        currentS.name?.trim() ||
+        auth.currentUser?.displayName?.trim() ||
+        auth.currentUser?.email?.split('@')[0] ||
+        'Peakus Scholar';
+
+      const profileInput: BountySyncProfileInput = {
+        displayName,
+        bio: localMeta.bio,
+        avatarEmoji: localMeta.avatarEmoji,
+        avatarPhotoUrl: localMeta.avatarPhotoUrl,
+        level: nextProfile.level,
+        highestLevel: Math.max(nextProfile.highestLevel, localMeta.highestLevel),
+        rawFocusHours: nextProfile.rawFocusHours,
+        hardcorePercent: nextProfile.hardcorePercent,
+        streakDays: nextStats.currentStreak,
+        sessionsCount: nextProfile.sessionsCount,
+      };
+
+      const prevTier = profileSnapshotRef.current.bountyTier;
+      if (auth.currentUser && isBrowserOnline()) {
+        try {
+          const earnRes = await earnBountyInFirestore({
+            minutes,
+            isHardcore,
+            streakDays: nextStats.currentStreak,
+            profileInput,
+          });
+          if (earnRes) {
+            if (earnRes.record.bountyTier !== prevTier) {
+              dopamineAudio.playLevelUp();
+            }
+            setBountyRecord(earnRes.record);
+            addToast(`Bounty raised +${earnRes.earned.toLocaleString('en-US')} ฿`);
+            return;
+          }
+        } catch {
+          // Fall through to local update + outbox queue if offline or transient Firestore failure
+        }
+      }
+
+      const localEarn = applyLocalBountyEarn({
+        minutes,
+        isHardcore,
+        streakDays: nextStats.currentStreak,
+        level: nextProfile.level,
+        totalFocusHours: nextProfile.rawFocusHours,
+      });
+      if (auth.currentUser) {
+        queueOfflineBountyEarn(auth.currentUser.uid, {
+          id: uid('be'),
+          minutes,
+          isHardcore,
+          streakDays: nextStats.currentStreak,
+          earnedAt: Date.now(),
+        });
+        refreshOfflineSyncStatus(auth.currentUser.uid);
+      }
+      if (localEarn.record.bountyTier !== prevTier) {
+        dopamineAudio.playLevelUp();
+      }
+      setBountyRecord(localEarn.record);
+      addToast(`Bounty raised +${localEarn.earned.toLocaleString('en-US')} ฿`);
+    },
+    [addToast]
+  );
 
   // Keep /publicProfiles/{uid} synchronized cleanly in Firestore
   useEffect(() => {
     if (!currentUser || authChecking) return;
+    if (!isBrowserOnline()) {
+      setOfflineProfileSyncPending(currentUser.uid, true);
+      refreshOfflineSyncStatus(currentUser.uid);
+      return;
+    }
     const timer = setTimeout(() => {
       const localMeta = loadLocalProfileMeta();
       const displayName =
@@ -1081,7 +1853,12 @@ export const App: React.FC = () => {
         hardcorePercent: profileFlexStats.hardcorePercent,
         streakDays: profileFlexStats.streakDays,
         sessionsCount: profileFlexStats.sessionsCount,
-      }).catch(() => {});
+      })
+        .then(() => setOfflineProfileSyncPending(currentUser.uid, false))
+        .catch(() => {
+          setOfflineProfileSyncPending(currentUser.uid, true);
+          refreshOfflineSyncStatus(currentUser.uid);
+        });
     }, 1500);
     return () => clearTimeout(timer);
   }, [
@@ -1097,18 +1874,129 @@ export const App: React.FC = () => {
     profileMetaVersion,
   ]);
 
+  const markRoomFinishProcessed = useCallback((finishId: string) => {
+    if (!finishId) return;
+    processedRoomFinishesRef.current.add(finishId);
+    const trimmed = Array.from(processedRoomFinishesRef.current).slice(-MAX_STORED_FINISH_IDS);
+    processedRoomFinishesRef.current = new Set(trimmed);
+    try {
+      localStorage.setItem(INFINITE_PROCESSED_FINISHES_KEY, JSON.stringify(trimmed));
+    } catch {}
+  }, []);
+
+  const logInfiniteCompletedSession = useCallback(
+    (
+      elapsedMs: number,
+      runs: [number, number][],
+      finishedAt: number,
+      nextTimerState: TimerState
+    ) => {
+      if (elapsedMs < 1000) return;
+      const currentS = settingsRef.current;
+      const tSettings = currentS.timer;
+      const dateKey = toLocalDateKey(finishedAt);
+      const task = activeTaskRef.current;
+      const startTs = runs[0]?.[0] ?? Math.max(0, finishedAt - elapsedMs);
+
+      const newSession: Session = {
+        id: uid('s'),
+        kind: 'focus',
+        phase: 'focus',
+        start: startTs,
+        end: finishedAt,
+        ms: elapsedMs,
+        completed: true,
+        hardcore: false,
+        runs,
+        taskId: task ? task.id : null,
+        title: task ? task.title : tSettings.label || 'Infinite Focus',
+      };
+      const nextSessions = commitSessions([newSession, ...sessionsRef.current]);
+
+      const currentFocusStats = Store.loadFocusStats();
+      const existingDayStat = currentFocusStats[dateKey] || {
+        date: dateKey,
+        focusMinutes: 0,
+        focusMs: 0,
+        sessionCount: 0,
+        breakMinutes: 0,
+        breakMs: 0,
+      };
+      const nextFocusStats = {
+        ...currentFocusStats,
+        [dateKey]: {
+          ...existingDayStat,
+          focusMs: existingDayStat.focusMs + elapsedMs,
+          focusMinutes: Math.round((existingDayStat.focusMs + elapsedMs) / 60000),
+          sessionCount: existingDayStat.sessionCount + 1,
+        },
+      };
+      Store.saveFocusStats(nextFocusStats);
+      setStatsVersion(v => v + 1);
+      sync.touch();
+      dopamineControllerRef.current?.celebrateSessionComplete(elapsedMs);
+
+      queueOrPushDomains({
+        history: { sessions: nextSessions },
+        timer: nextTimerState,
+        pomodoro: buildPomodoroSnapshot(currentS, nextTimerState, nextFocusStats),
+      });
+      void awardBountyForFocusSession(elapsedMs, false, nextSessions);
+    },
+    [commitSessions, queueOrPushDomains, buildPomodoroSnapshot, awardBountyForFocusSession]
+  );
+
   // Broadcast timer update to room ONLY if user is Host and room is in synced mode
-  const broadcastIfHost = useCallback((nextTimer: TimerState) => {
-    const r = activeRoomRef.current;
-    if (
-      currentRoomCode &&
-      auth.currentUser &&
-      r?.hostId === auth.currentUser.uid &&
-      r?.timerMode === 'synced'
-    ) {
-      broadcastRoomTimer(currentRoomCode, nextTimer).catch(() => {});
-    }
-  }, [currentRoomCode]);
+  const broadcastIfHost = useCallback(
+    (nextTimer: TimerState, finishEvent: InfiniteFinishEvent | null = null) => {
+      const r = activeRoomRef.current;
+      if (
+        currentRoomCode &&
+        auth.currentUser &&
+        r?.hostId === auth.currentUser.uid &&
+        r?.timerMode === 'synced'
+      ) {
+        broadcastRoomTimer(currentRoomCode, nextTimer, finishEvent).catch(() => {});
+      } else if (
+        isLocalPreviewBypass &&
+        currentRoomCode === 'PEAK99' &&
+        r?.hostId === 'local-preview-you' &&
+        r?.timerMode === 'synced'
+      ) {
+        setActiveRoom(prev =>
+          prev
+            ? {
+                ...prev,
+                timer: {
+                  mode: nextTimer.mode || 'pomodoro',
+                  status: nextTimer.status,
+                  phase: nextTimer.phase,
+                  remainingMs: nextTimer.remainingMs,
+                  durationMs: nextTimer.durationMs,
+                  cycle: nextTimer.cycle,
+                  startedAt: nextTimer.startedAt ?? null,
+                  targetEndTime: nextTimer.targetEndTime ?? null,
+                  elapsedMs: nextTimer.elapsedMs || 0,
+                  runs: (nextTimer.runs || []).map(([s, e]) => ({ s, e })),
+                  runStart: nextTimer.runStart ?? null,
+                  sessionId: nextTimer.sessionId ?? null,
+                  finishEvent: finishEvent
+                    ? {
+                        ...finishEvent,
+                        runs: finishEvent.runs.map(pair =>
+                          Array.isArray(pair) ? { s: pair[0], e: pair[1] } : pair
+                        ),
+                      }
+                    : null,
+                },
+                updatedAt: Date.now(),
+              }
+            : prev
+        );
+      }
+    },
+    [currentRoomCode, isLocalPreviewBypass]
+  );
 
   // Persist current room code & chat notification prefs
   useEffect(() => {
@@ -1195,13 +2083,23 @@ export const App: React.FC = () => {
         : 'idle';
 
     const curTimer = timerRef.current;
+    const isInf = curTimer.mode === 'infinite' || settingsRef.current.timer.mode === 'infinite';
     const joinTimerSnapshot = {
-      phase: curTimer.phase,
-      remainingMs:
-        curTimer.status === 'running' && curTimer.targetEndTime
-          ? Math.max(0, curTimer.targetEndTime - Date.now())
-          : curTimer.remainingMs,
-      targetEndAt: curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+      mode: isInf ? ('infinite' as const) : settingsRef.current.timer.mode,
+      phase: isInf ? ('focus' as const) : curTimer.phase,
+      remainingMs: isInf
+        ? 0
+        : curTimer.status === 'running' && curTimer.targetEndTime
+        ? Math.max(0, curTimer.targetEndTime - Date.now())
+        : curTimer.remainingMs,
+      targetEndAt: !isInf && curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+      elapsedMs: isInf
+        ? curTimer.status === 'running'
+          ? sumRunsMs(sanitizeRuns(curTimer.runs))
+          : computeInfiniteElapsedMs(curTimer, Date.now())
+        : 0,
+      runStart: isInf && curTimer.status === 'running' ? curTimer.runStart ?? null : null,
+      nowMode: !!settingsRef.current.clock.nowMode,
     };
 
     joinStudyRoom(
@@ -1209,13 +2107,16 @@ export const App: React.FC = () => {
       status,
       activeTask?.title,
       computedStats.todayFocusMs,
-      !!settingsRef.current.timer.hardcoreMode,
-      seasonLevelRef.current.level,
+      isInf ? false : !!settingsRef.current.timer.hardcoreMode,
+      profileFlexStatsRef.current.level,
       profileSnapshotRef.current,
       joinTimerSnapshot
     )
-      .then(({ room }) => {
+      .then(({ room, member }) => {
         if (cancelled) return;
+        const joinedAtTs = member?.joinedAt || Date.now();
+        myRoomJoinedAtRef.current = joinedAtTs;
+        setRoomJoinedAtState(joinedAtTs);
         setCurrentRoomCode(room.code);
         setRoomsOpen(true);
         setPendingInviteRoomCode(null);
@@ -1246,8 +2147,9 @@ export const App: React.FC = () => {
           : 'idle';
       const visibleTask = ownRoomTaskText !== undefined ? ownRoomTaskText : activeTask?.title;
       const curTimer = timerRef.current;
+      const isInf = curTimer.mode === 'infinite' || settingsRef.current.timer.mode === 'infinite';
       const snapRemaining =
-        curTimer.status === 'running' && curTimer.targetEndTime
+        !isInf && curTimer.status === 'running' && curTimer.targetEndTime
           ? Math.max(0, curTimer.targetEndTime - Date.now())
           : curTimer.remainingMs;
       updateMemberPresence(
@@ -1255,14 +2157,22 @@ export const App: React.FC = () => {
         status,
         visibleTask,
         computedStats.todayFocusMs,
-        !!settings.timer.hardcoreMode,
+        isInf ? false : !!settings.timer.hardcoreMode,
         ownRoomTaskDone,
-        seasonLevelRef.current.level,
+        profileFlexStatsRef.current.level,
         profileSnapshotRef.current,
         {
-          phase: curTimer.phase,
-          remainingMs: snapRemaining,
-          targetEndAt: curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+          mode: isInf ? 'infinite' : settingsRef.current.timer.mode,
+          phase: isInf ? 'focus' : curTimer.phase,
+          remainingMs: isInf ? 0 : snapRemaining,
+          targetEndAt: !isInf && curTimer.status === 'running' ? curTimer.targetEndTime ?? null : null,
+          elapsedMs: isInf
+            ? curTimer.status === 'running'
+              ? sumRunsMs(sanitizeRuns(curTimer.runs))
+              : computeInfiniteElapsedMs(curTimer, Date.now())
+            : 0,
+          runStart: isInf && curTimer.status === 'running' ? curTimer.runStart ?? null : null,
+          nowMode: !!settings.clock.nowMode,
         }
       ).catch(() => {});
     };
@@ -1273,12 +2183,15 @@ export const App: React.FC = () => {
     currentRoomCode,
     timerState.status,
     timerState.phase,
+    timerState.mode,
     activeTask?.title,
     ownRoomTaskText,
     ownRoomTaskDone,
     computedStats.todayFocusMs,
     settings.timer.hardcoreMode,
-    seasonLevel.level,
+    settings.timer.mode,
+    settings.clock.nowMode,
+    profileFlexStats.level,
     profileSnapshot,
   ]);
 
@@ -1288,10 +2201,18 @@ export const App: React.FC = () => {
       if (isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
         return;
       }
+      myRoomJoinedAtRef.current = null;
+      setRoomJoinedAtState(null);
       setActiveRoom(null);
       setRoomMembers([]);
       setRoomMessages([]);
       return;
+    }
+
+    if (!myRoomJoinedAtRef.current) {
+      const initJoined = Date.now();
+      myRoomJoinedAtRef.current = initJoined;
+      setRoomJoinedAtState(initJoined);
     }
 
     seenRoomMessageCutoffRef.current = Date.now() - 2000;
@@ -1299,21 +2220,43 @@ export const App: React.FC = () => {
 
     const unsubRoom = subscribeToStudyRoom(currentRoomCode, remoteRoom => {
       if (!remoteRoom || remoteRoom.closed) {
+        const wasSyncedInfiniteFollower =
+          activeRoomRef.current?.timerMode === 'synced' &&
+          activeRoomRef.current?.timer?.mode === 'infinite' &&
+          activeRoomRef.current.hostId !== auth.currentUser?.uid;
+        myRoomJoinedAtRef.current = null;
+        setRoomJoinedAtState(null);
         setCurrentRoomCode(null);
         setActiveRoom(null);
         setRoomMembers([]);
         setRoomMessages([]);
         setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
+        if (wasSyncedInfiniteFollower) {
+          const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+          setTimerState(resetNext);
+          Store.saveTimer(resetNext);
+        }
         addToast('The study room was closed by the host.', 'err');
         return;
       }
 
       if (remoteRoom.kickedUserIds?.includes(auth.currentUser?.uid || '')) {
+        const wasSyncedInfiniteFollower =
+          activeRoomRef.current?.timerMode === 'synced' &&
+          activeRoomRef.current?.timer?.mode === 'infinite' &&
+          activeRoomRef.current.hostId !== auth.currentUser?.uid;
+        myRoomJoinedAtRef.current = null;
+        setRoomJoinedAtState(null);
         setCurrentRoomCode(null);
         setActiveRoom(null);
         setRoomMembers([]);
         setRoomMessages([]);
         setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
+        if (wasSyncedInfiniteFollower) {
+          const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+          setTimerState(resetNext);
+          Store.saveTimer(resetNext);
+        }
         addToast('You were removed from the study room by the host.', 'err');
         return;
       }
@@ -1321,18 +2264,84 @@ export const App: React.FC = () => {
       setActiveRoom(remoteRoom);
 
       // Drift-free synchronized timer follower (protects active personal Hardcore run)
+      const myUid = auth.currentUser?.uid;
+      const isFollower = remoteRoom.timerMode === 'synced' && remoteRoom.hostId !== myUid && !!remoteRoom.timer;
+
+      // Infinite room finishEvent & live follower synchronization
+      if (isFollower && remoteRoom.timer?.mode === 'infinite') {
+        const syncedInf = remoteRoom.timer;
+        if (settingsRef.current.timer.mode !== 'infinite' || settingsRef.current.timer.hardcoreMode) {
+          const nextInfSettings = Store.normSettings({
+            ...settingsRef.current,
+            timer: enforceInfiniteModeRules({
+              ...settingsRef.current.timer,
+              mode: 'infinite',
+              hardcoreMode: false,
+            }),
+          });
+          setSettings(nextInfSettings);
+          Store.saveSettings(nextInfSettings);
+        }
+
+        if (syncedInf.finishEvent) {
+          const effectiveJoin = myRoomJoinedAtRef.current ?? Date.now();
+          const finishResolution = resolveFollowerInfiniteFinish(
+            syncedInf.finishEvent,
+            effectiveJoin,
+            processedRoomFinishesRef.current
+          );
+          if (finishResolution.shouldProcessEvent) {
+            markRoomFinishProcessed(syncedInf.finishEvent.id);
+            const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+            setTimerState(resetNext);
+            Store.saveTimer(resetNext);
+
+            if (finishResolution.shouldLogSession) {
+              logInfiniteCompletedSession(
+                finishResolution.elapsedMs,
+                finishResolution.runs,
+                syncedInf.finishEvent.finishedAt,
+                resetNext
+              );
+              audioX.ensure();
+              audioX.playAlert(settingsRef.current.timer.sound, settingsRef.current.timer.volume);
+              addToast(
+                finishResolution.clippedForLateJoin
+                  ? `🏁 Host finished Infinite session! Logged ${fmtDur(finishResolution.elapsedMs)} from when you joined.`
+                  : `🏁 Host finished Infinite session! ${fmtDur(finishResolution.elapsedMs)} logged to your stats.`
+              );
+            } else {
+              addToast('🏁 Host finished the Infinite session.');
+            }
+            return;
+          }
+        }
+
+        const syncedLocal = resolveSyncedInfiniteTimerState(syncedInf, timerRef.current, Date.now());
+        setTimerState(prev => {
+          if (
+            prev.mode === 'infinite' &&
+            prev.status === syncedLocal.status &&
+            prev.runStart === syncedLocal.runStart &&
+            (prev.runs?.length || 0) === (syncedLocal.runs?.length || 0) &&
+            Math.abs((prev.elapsedMs || 0) - (syncedLocal.elapsedMs || 0)) < 2000
+          ) {
+            return prev;
+          }
+          Store.saveTimer(syncedLocal);
+          return syncedLocal;
+        });
+        return;
+      }
+
       const localHardcoreRunning =
         !!settingsRef.current.timer.hardcoreMode && timerRef.current.status === 'running';
-      if (
-        remoteRoom.timerMode === 'synced' &&
-        remoteRoom.hostId !== auth.currentUser?.uid &&
-        remoteRoom.timer &&
-        !localHardcoreRunning
-      ) {
+      if (isFollower && remoteRoom.timer && !localHardcoreRunning) {
         const synced = computeSyncedTimerDisplay(remoteRoom.timer, Date.now());
-        if (synced) {
+        if (synced && synced.mode !== 'infinite') {
           setTimerState(prev => {
             if (
+              prev.mode === synced.mode &&
               prev.status === synced.status &&
               prev.phase === synced.phase &&
               prev.cycle === synced.cycle &&
@@ -1343,6 +2352,7 @@ export const App: React.FC = () => {
             }
             const nextState: TimerState = {
               ...prev,
+              mode: synced.mode,
               status: synced.status,
               phase: synced.phase,
               remainingMs: synced.remainingMs,
@@ -1360,6 +2370,11 @@ export const App: React.FC = () => {
 
     const unsubMembers = subscribeToRoomMembers(currentRoomCode, list => {
       setRoomMembers(list);
+      const mine = list.find(m => m.userId === auth.currentUser?.uid);
+      if (mine?.joinedAt && (!myRoomJoinedAtRef.current || mine.joinedAt < myRoomJoinedAtRef.current)) {
+        myRoomJoinedAtRef.current = mine.joinedAt;
+        setRoomJoinedAtState(mine.joinedAt);
+      }
     });
 
     const unsubMessages = subscribeToRoomMessages(
@@ -1475,7 +2490,8 @@ export const App: React.FC = () => {
       const now = Date.now();
       const dateKey = toLocalDateKey(now);
       const isHardcoreRun = !!tSettings.hardcoreMode;
-      const prevSeasonLevel = seasonLevelRef.current.level;
+
+      const taskForSession = activeTaskRef.current;
 
       // Record completed session in history
       const newSession: Session = {
@@ -1487,23 +2503,13 @@ export const App: React.FC = () => {
         ms: durationMs,
         completed: true,
         hardcore: prevPhase === 'focus' ? isHardcoreRun : false,
-        taskId: prevPhase === 'focus' && activeTask ? activeTask.id : null,
-        title: prevPhase === 'focus' ? (activeTask ? activeTask.title : tSettings.label || 'Focus') : '',
+        taskId: prevPhase === 'focus' && taskForSession ? taskForSession.id : null,
+        title: prevPhase === 'focus' ? (taskForSession ? taskForSession.title : tSettings.label || 'Focus') : '',
       };
-      const nextSessions = [newSession, ...sessionsRef.current];
-      setSessions(nextSessions);
-      Store.saveSessions(nextSessions);
+      const nextSessions = commitSessions([newSession, ...sessionsRef.current]);
 
       if (prevPhase === 'focus') {
-        const nextSeason = computeSeasonLevel(nextSessions, tSettings.streakGoal);
-        if (nextSeason.level > prevSeasonLevel) {
-          dopamineAudio.playLevelUp();
-          addToast(
-            `⬆️ Season 1 Level Up! Lv.${nextSeason.level} (${nextSeason.tier.name})${
-              isHardcoreRun ? ' · 🔥 2.5× Hardcore Boost!' : ''
-            }`
-          );
-        }
+        void awardBountyForFocusSession(durationMs, isHardcoreRun, nextSessions);
       }
 
       // Log completed focus duration and session count to daily historical stats (keyed by YYYY-MM-DD)
@@ -1569,14 +2575,22 @@ export const App: React.FC = () => {
           durationMs: nextBreakDuration,
           autoStart: tSettings.autoBreak,
           nextCycle,
+          mode: tSettings.mode,
         };
-        // Put timer in paused state at 0 until user chooses
-        setTimerState(prev => ({
-          ...prev,
+        // Put timer in paused state at 0 until user chooses, and IMMEDIATELY persist completed history & stats
+        const pausedFlowTimer: TimerState = {
+          ...timerRef.current,
           status: 'paused',
           remainingMs: 0,
           targetEndTime: null,
-        }));
+        };
+        setTimerState(pausedFlowTimer);
+        Store.saveTimer(pausedFlowTimer);
+        queueOrPushDomains({
+          history: { sessions: nextSessions },
+          timer: pausedFlowTimer,
+          pomodoro: buildPomodoroSnapshot(currentS, pausedFlowTimer, nextFocusStats),
+        });
         setShowFlowPrompt(true);
 
         if (
@@ -1587,7 +2601,10 @@ export const App: React.FC = () => {
         ) {
           try {
             new Notification('Session Complete!', {
-              body: 'Want to continue your flow (+10 min) or take a break?',
+              body:
+                tSettings.mode === 'countdown'
+                  ? 'Want to continue (+10 min) or finish your session?'
+                  : 'Want to continue your flow (+10 min) or take a break?',
               tag: 'peakus-timer',
             });
           } catch {}
@@ -1711,7 +2728,7 @@ export const App: React.FC = () => {
         } catch {}
       }
     },
-    [sessions, activeTask, getPhaseDuration, addToast, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]
+    [commitSessions, getPhaseDuration, addToast, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot, awardBountyForFocusSession]
   );
 
   // Expose test triggers in window
@@ -1720,29 +2737,94 @@ export const App: React.FC = () => {
       const cur = timerRef.current;
       handleSegmentEnd(cur.phase || 'focus', cur.durationMs || 25 * 60 * 1000);
     };
-    (window as any).__seedDemoRoomForTesting = (opts?: { asHost?: boolean }) => {
+    (window as any).__seedDemoRoomForTesting = (opts?: {
+      asHost?: boolean;
+      infinite?: boolean;
+      nowMode?: boolean;
+      joinedAgoMs?: number;
+      hostStartedAgoMs?: number;
+    }) => {
       const asHost = opts?.asHost ?? true;
+      const isInf = !!opts?.infinite;
+      const roomNow = !!opts?.nowMode;
       const now = Date.now();
+      const joinedAgoMs = opts?.joinedAgoMs ?? 120000;
+      const hostStartedAgoMs = opts?.hostStartedAgoMs ?? (isInf ? 6 * 60 * 1000 : 3 * 60 * 1000);
       const demoCode = 'PEAK99';
       const myName = settingsRef.current.name?.trim() || 'You';
+      const myJoinAt = now - joinedAgoMs;
+      myRoomJoinedAtRef.current = myJoinAt;
+      setRoomJoinedAtState(myJoinAt);
       setCurrentRoomCode(demoCode);
+
+      if (isInf) {
+        const nextInfSettings = Store.normSettings({
+          ...settingsRef.current,
+          timer: enforceInfiniteModeRules({
+            ...settingsRef.current.timer,
+            mode: 'infinite',
+            hardcoreMode: false,
+          }),
+        });
+        setSettings(nextInfSettings);
+        Store.saveSettings(nextInfSettings);
+
+        const infTimerState: TimerState = {
+          v: 1,
+          mode: 'infinite',
+          phase: 'focus',
+          status: 'running',
+          durationMs: 0,
+          remainingMs: 0,
+          elapsedMs: 0,
+          targetEndTime: null,
+          runStart: now - hostStartedAgoMs,
+          runs: [],
+          cycle: 0,
+          sessionId: 'demo-inf-session',
+          startedAt: now - hostStartedAgoMs,
+          sessionStartedAt: now - hostStartedAgoMs,
+          updatedAt: now,
+        };
+        setTimerState(infTimerState);
+        Store.saveTimer(infTimerState);
+      }
+
       setActiveRoom({
         code: demoCode,
-        name: 'Deep Focus Hall',
+        name: isInf ? 'Infinite Marathon Hall' : 'Deep Focus Hall',
         hostId: asHost ? 'local-preview-you' : 'demo-host',
         hostName: asHost ? myName : 'Alex',
         timerMode: 'synced',
+        nowMode: roomNow,
         sharedSpace: null,
-        timer: {
-          status: 'running',
-          phase: 'focus',
-          remainingMs: 22 * 60 * 1000,
-          durationMs: 25 * 60 * 1000,
-          cycle: 1,
-          targetEndTime: now + 22 * 60 * 1000,
-          startedAt: now - 3 * 60 * 1000,
-        },
-        createdAt: now - 300000,
+        timer: isInf
+          ? {
+              mode: 'infinite',
+              status: 'running',
+              phase: 'focus',
+              remainingMs: 0,
+              durationMs: 0,
+              cycle: 0,
+              startedAt: now - hostStartedAgoMs,
+              targetEndTime: null,
+              elapsedMs: 0,
+              runs: [],
+              runStart: now - hostStartedAgoMs,
+              sessionId: 'demo-inf-session',
+              finishEvent: null,
+            }
+          : {
+              mode: 'pomodoro',
+              status: 'running',
+              phase: 'focus',
+              remainingMs: 22 * 60 * 1000,
+              durationMs: 25 * 60 * 1000,
+              cycle: 1,
+              targetEndTime: now + 22 * 60 * 1000,
+              startedAt: now - 3 * 60 * 1000,
+            },
+        createdAt: now - 600000,
         updatedAt: now,
       });
       setRoomMembers([
@@ -1750,38 +2832,52 @@ export const App: React.FC = () => {
           userId: 'demo-host',
           displayName: 'Alex',
           status: 'focusing',
+          timerMode: isInf ? 'infinite' : 'pomodoro',
           timerPhase: 'focus',
-          timerRemainingMs: 18 * 60 * 1000,
-          timerTargetEndAt: now + 18 * 60 * 1000 + 42000,
+          timerRemainingMs: isInf ? 0 : 18 * 60 * 1000,
+          timerTargetEndAt: isInf ? null : now + 18 * 60 * 1000 + 42000,
+          timerElapsedMs: 0,
+          timerRunStart: isInf ? now - hostStartedAgoMs : null,
+          nowMode: roomNow,
           currentTask: 'Linear Algebra Ch. 4',
           level: 64,
           highestLevel: 68,
           bio: 'Differential equations & espresso.',
           avatarEmoji: '⚡',
           totalFocusHours: 112.4,
-          hardcorePercent: 42,
+          hardcorePercent: isInf ? 0 : 42,
           streakDays: 19,
+          bounty: 185_000_000,
+          peakBounty: 198_000_000,
+          bountyTier: 'Supernova',
           todayFocusMs: 45 * 60 * 1000,
           isHost: !asHost,
-          joinedAt: now - 300000,
+          joinedAt: now - 600000,
           lastActive: now,
         },
         {
           userId: 'demo-maya',
           displayName: 'Maya',
           status: 'focusing',
+          timerMode: isInf ? 'infinite' : 'pomodoro',
           timerPhase: 'focus',
-          timerRemainingMs: 12 * 60 * 1000,
-          timerTargetEndAt: now + 12 * 60 * 1000 + 15000,
+          timerRemainingMs: isInf ? 0 : 12 * 60 * 1000,
+          timerTargetEndAt: isInf ? null : now + 12 * 60 * 1000 + 15000,
+          timerElapsedMs: 0,
+          timerRunStart: isInf ? now - hostStartedAgoMs : null,
+          nowMode: false,
           currentTask: 'Organic Chem Mechanisms',
-          hardcoreMode: true,
+          hardcoreMode: !isInf,
           level: 142,
           highestLevel: 149,
-          bio: 'MCAT sprint · Hardcore runs only.',
+          bio: 'MCAT sprint.',
           avatarEmoji: '🔥',
           totalFocusHours: 486.0,
           hardcorePercent: 78,
           streakDays: 54,
+          bounty: 1_420_000_000,
+          peakBounty: 1_420_000_000,
+          bountyTier: 'Yonko',
           todayFocusMs: 95 * 60 * 1000,
           isHost: false,
           joinedAt: now - 200000,
@@ -1791,6 +2887,7 @@ export const App: React.FC = () => {
           userId: 'demo-sam',
           displayName: 'Sam',
           status: 'break',
+          timerMode: 'pomodoro',
           timerPhase: 'short',
           timerRemainingMs: 0,
           timerTargetEndAt: now - 4 * 60 * 1000,
@@ -1802,6 +2899,9 @@ export const App: React.FC = () => {
           totalFocusHours: 41.5,
           hardcorePercent: 18,
           streakDays: 6,
+          bounty: 42_000_000,
+          peakBounty: 46_000_000,
+          bountyTier: 'Rookie',
           todayFocusMs: 30 * 60 * 1000,
           isHost: false,
           joinedAt: now - 160000,
@@ -1811,15 +2911,19 @@ export const App: React.FC = () => {
           userId: 'local-preview-you',
           displayName: myName,
           status: 'focusing',
+          timerMode: isInf ? 'infinite' : 'pomodoro',
           timerPhase: 'focus',
-          timerRemainingMs: 22 * 60 * 1000,
-          timerTargetEndAt: now + 22 * 60 * 1000,
+          timerRemainingMs: isInf ? 0 : 22 * 60 * 1000,
+          timerTargetEndAt: isInf ? null : now + 22 * 60 * 1000,
+          timerElapsedMs: 0,
+          timerRunStart: isInf ? now - hostStartedAgoMs : null,
+          nowMode: !!settingsRef.current.clock.nowMode,
           currentTask: 'Building Peakus',
-          level: seasonLevelRef.current.level,
+          level: profileFlexStatsRef.current.level,
           ...profileSnapshotRef.current,
           todayFocusMs: 25 * 60 * 1000,
           isHost: asHost,
-          joinedAt: now - 120000,
+          joinedAt: myJoinAt,
           lastActive: now,
         },
       ]);
@@ -1828,7 +2932,9 @@ export const App: React.FC = () => {
           id: 'demo-msg-1',
           senderId: 'system',
           senderName: 'System',
-          text: 'Welcome to Deep Focus Hall! 25m sprint in progress.',
+          text: isInf
+            ? 'Welcome to Infinite Marathon Hall! Host controls Start, Pause, and Finish.'
+            : 'Welcome to Deep Focus Hall! 25m sprint in progress.',
           type: 'system',
           createdAt: now - 120000,
         },
@@ -1836,17 +2942,78 @@ export const App: React.FC = () => {
           id: 'demo-msg-2',
           senderId: 'demo-host',
           senderName: 'Alex',
-          text: 'Locked in for the next 25m — let’s crush it!',
+          text: 'Locked in — let’s crush it!',
           type: 'chat',
           createdAt: now - 60000,
         },
       ]);
     };
+
+    (window as any).__simulateHostInfiniteFinishForTesting = (hostElapsedMs = 10 * 60 * 1000) => {
+      const now = Date.now();
+      const finishId = uid('simfin');
+      const runs: [number, number][] = [[now - hostElapsedMs, now]];
+      const finishEvent: InfiniteFinishEvent = {
+        id: finishId,
+        sessionId: 'demo-inf-session',
+        finishedAt: now,
+        totalElapsedMs: hostElapsedMs,
+        runs,
+      };
+      const effectiveJoin = myRoomJoinedAtRef.current ?? now;
+      const resolution = resolveFollowerInfiniteFinish(
+        finishEvent,
+        effectiveJoin,
+        processedRoomFinishesRef.current
+      );
+      if (resolution.shouldProcessEvent) {
+        markRoomFinishProcessed(finishId);
+        const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+        setTimerState(resetNext);
+        Store.saveTimer(resetNext);
+        if (resolution.shouldLogSession) {
+          logInfiniteCompletedSession(resolution.elapsedMs, resolution.runs, now, resetNext);
+          addToast(
+            resolution.clippedForLateJoin
+              ? `🏁 Host finished Infinite session! Logged ${fmtDur(resolution.elapsedMs)} from when you joined.`
+              : `🏁 Host finished Infinite session! ${fmtDur(resolution.elapsedMs)} logged.`
+          );
+        }
+        setActiveRoom(prev =>
+          prev
+            ? {
+                ...prev,
+                timer: {
+                  mode: 'infinite',
+                  status: 'idle',
+                  phase: 'focus',
+                  remainingMs: 0,
+                  durationMs: 0,
+                  cycle: 0,
+                  startedAt: null,
+                  targetEndTime: null,
+                  elapsedMs: 0,
+                  runs: [],
+                  runStart: null,
+                  sessionId: null,
+                  finishEvent: {
+                    ...finishEvent,
+                    runs: runs.map(([s, e]) => ({ s, e })),
+                  },
+                },
+              }
+            : prev
+        );
+      }
+      return resolution;
+    };
+
     return () => {
       delete (window as any).__expireTimerForTesting;
       delete (window as any).__seedDemoRoomForTesting;
+      delete (window as any).__simulateHostInfiniteFinishForTesting;
     };
-  }, [handleSegmentEnd]);
+  }, [handleSegmentEnd, logInfiniteCompletedSession, markRoomFinishProcessed, addToast]);
 
   const handleSelectRoomSpace = useCallback(
     async (space: RoomSpace | null) => {
@@ -1939,12 +3106,38 @@ export const App: React.FC = () => {
     const now = Date.now();
     const currentS = settingsRef.current;
     const currentLang = currentS.language || 'en';
-    const nextPhase: TimerPhase = pending?.nextPhase || 'short';
+    const flowModeType = pending?.mode || currentS.timer.mode;
+    const isCountdownFinish = flowModeType === 'countdown';
+    const nextPhase: TimerPhase = isCountdownFinish ? 'focus' : pending?.nextPhase || 'short';
     const nextDuration = pending?.durationMs || getPhaseDuration(nextPhase, currentS);
     const nextCycle = pending?.nextCycle ?? (timerRef.current.cycle + 1);
     pendingBreakRef.current = null;
 
-    // Taking a break from the Flow prompt (either click or auto-countdown 0s) starts the break immediately
+    if (isCountdownFinish) {
+      // Countdown mode + Flow toggle: "Finish" stops cleanly at ready FOCUS state
+      const nextState: TimerState = {
+        status: 'idle',
+        phase: 'focus',
+        remainingMs: nextDuration,
+        durationMs: nextDuration,
+        cycle: nextCycle,
+        targetEndTime: null,
+        startedAt: null,
+        sessionStartedAt: null,
+        interrupted: false,
+      };
+      setTimerState(nextState);
+      Store.saveTimer(nextState);
+      broadcastIfHost(nextState);
+      queueOrPushDomains({
+        timer: nextState,
+        pomodoro: buildPomodoroSnapshot(currentS, nextState),
+      });
+      addToast('Countdown finished.');
+      return;
+    }
+
+    // Pomodoro mode: Taking a break from the Flow prompt starts the break immediately
     const nextState: TimerState = {
       status: 'running',
       phase: nextPhase,
@@ -2255,14 +3448,21 @@ export const App: React.FC = () => {
     };
   }, [handleUpdateTodos, dispatchTodoNotification]);
 
-  // Drift-Free Timer Tick Engine using timestamp deltas (targetEndTime - Date.now())
+  // Drift-Free Timer Tick Engine using timestamp deltas (targetEndTime - Date.now() or runStart delta for Infinite)
   useEffect(() => {
     if (timerState.status !== 'running') return;
 
     const tick = () => {
       const cur = timerRef.current;
-      if (cur.status !== 'running' || !cur.targetEndTime) return;
+      if (cur.status !== 'running') return;
       const now = Date.now();
+
+      if (cur.mode === 'infinite') {
+        setInfiniteTick(now);
+        return;
+      }
+
+      if (!cur.targetEndTime) return;
       const remaining = Math.max(0, cur.targetEndTime - now);
 
       if (remaining <= 0) {
@@ -2289,17 +3489,28 @@ export const App: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleVisibility);
     };
-  }, [timerState.status, handleSegmentEnd]);
+  }, [timerState.status, timerState.mode, handleSegmentEnd]);
 
   // Sync timer duration if settings change while timer is idle
   useEffect(() => {
     if (timerRef.current.status === 'idle') {
+      if (settings.timer.mode === 'infinite') {
+        setTimerState(prev => {
+          if (prev.status !== 'idle') return prev;
+          if (prev.mode === 'infinite' && (prev.elapsedMs || 0) === 0 && (prev.runs?.length || 0) === 0) {
+            return prev;
+          }
+          return resetInfiniteTimerState(prev.cycle || 0);
+        });
+        return;
+      }
       const dur = getPhaseDuration(timerRef.current.phase, settings);
       setTimerState(prev => {
         if (prev.status !== 'idle') return prev;
-        if (prev.durationMs === dur && prev.remainingMs === dur) return prev;
+        if (prev.mode === settings.timer.mode && prev.durationMs === dur && prev.remainingMs === dur) return prev;
         return {
           ...prev,
+          mode: settings.timer.mode,
           durationMs: dur,
           remainingMs: dur,
           targetEndTime: null,
@@ -2315,11 +3526,133 @@ export const App: React.FC = () => {
     getPhaseDuration,
   ]);
 
-  // Controls Handlers
-  const handleToggleTimer = () => {
+  const isSyncedFollowerLocked = useCallback(() => {
+    const r = activeRoomRef.current;
+    const myUid =
+      auth.currentUser?.uid ||
+      (isLocalPreviewBypass && currentRoomCode === 'PEAK99' ? 'local-preview-you' : undefined);
+    return Boolean(r && r.timerMode === 'synced' && myUid && r.hostId !== myUid);
+  }, [currentRoomCode, isLocalPreviewBypass]);
+
+  const handleToggleRoomNowMode = useCallback(async () => {
+    const r = activeRoomRef.current;
+    if (!r || !currentRoomCode) return;
+    const nextNow = !r.nowMode;
+    if (!auth.currentUser && isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
+      setActiveRoom(prev => (prev ? { ...prev, nowMode: nextNow, updatedAt: Date.now() } : prev));
+      addToast(nextNow ? 'Room NOW Mode enabled for everyone!' : 'Room NOW Mode turned off.');
+      return;
+    }
+    await updateRoomSettings(currentRoomCode, { nowMode: nextNow });
+    addToast(nextNow ? 'Room NOW Mode enabled for everyone!' : 'Room NOW Mode turned off.');
+  }, [currentRoomCode, isLocalPreviewBypass, addToast]);
+
+  const handleFinishInfiniteTimer = useCallback(() => {
+    if (isSyncedFollowerLocked()) {
+      addToast('Only the room host can finish the synced timer.', 'err');
+      return;
+    }
     audioX.ensure();
     const cur = timerRef.current;
     const now = Date.now();
+    const finishRes = finishInfiniteTimer(cur, now, () => uid('inffin'));
+
+    setTimerState(finishRes.nextState);
+    Store.saveTimer(finishRes.nextState);
+    markRoomFinishProcessed(finishRes.finishId);
+
+    const r = activeRoomRef.current;
+    const myUid =
+      auth.currentUser?.uid ||
+      (isLocalPreviewBypass && currentRoomCode === 'PEAK99' ? 'local-preview-you' : undefined);
+    const amHostInSyncedRoom = Boolean(r && r.timerMode === 'synced' && myUid && r.hostId === myUid);
+
+    if (finishRes.shouldLog) {
+      logInfiniteCompletedSession(
+        finishRes.totalElapsedMs,
+        finishRes.runs,
+        finishRes.finishedAt,
+        finishRes.nextState
+      );
+      audioX.playAlert(settingsRef.current.timer.sound, settingsRef.current.timer.volume);
+      addToast(
+        amHostInSyncedRoom
+          ? `🏁 Finished Infinite session (${fmtDur(finishRes.totalElapsedMs)}) — logged for you & synced room members!`
+          : `✓ Finished Infinite session — ${fmtDur(finishRes.totalElapsedMs)} logged to your stats!`
+      );
+    } else {
+      addToast('Infinite timer reset (session under 1s not logged).');
+    }
+
+    const finishEventPayload: InfiniteFinishEvent | null = finishRes.shouldLog
+      ? {
+          id: finishRes.finishId,
+          sessionId: finishRes.sessionId,
+          finishedAt: finishRes.finishedAt,
+          totalElapsedMs: finishRes.totalElapsedMs,
+          runs: finishRes.runs,
+        }
+      : null;
+
+    if (amHostInSyncedRoom && currentRoomCode) {
+      broadcastIfHost(finishRes.nextState, finishEventPayload);
+      if (finishRes.shouldLog) {
+        const senderName =
+          auth.currentUser
+            ? getCurrentUserName()
+            : settingsRef.current.name?.trim() || 'Host';
+        const sysText = `🏁 ${senderName} finished the Infinite session (${fmtDur(finishRes.totalElapsedMs)}) — everyone's joined study time has been logged!`;
+        if (!auth.currentUser && isLocalPreviewBypass && currentRoomCode === 'PEAK99') {
+          setRoomMessages(prev => [
+            ...prev,
+            {
+              id: uid('sys-inffin'),
+              senderId: 'system',
+              senderName: 'System',
+              text: sysText,
+              type: 'system',
+              createdAt: now,
+            },
+          ]);
+        } else {
+          sendRoomMessage(currentRoomCode, sysText, 'system').catch(() => {});
+        }
+      }
+    } else {
+      queueOrPushDomains({ timer: finishRes.nextState });
+    }
+  }, [
+    isSyncedFollowerLocked,
+    addToast,
+    markRoomFinishProcessed,
+    isLocalPreviewBypass,
+    currentRoomCode,
+    logInfiniteCompletedSession,
+    broadcastIfHost,
+    queueOrPushDomains,
+  ]);
+
+  // Controls Handlers
+  const handleToggleTimer = () => {
+    if (isSyncedFollowerLocked()) {
+      addToast('Timer is controlled by the room host.', 'err');
+      return;
+    }
+    audioX.ensure();
+    const cur = timerRef.current;
+    const now = Date.now();
+
+    if (settingsRef.current.timer.mode === 'infinite' || cur.mode === 'infinite') {
+      const next =
+        cur.status === 'running'
+          ? pauseInfiniteTimer(cur, now)
+          : startInfiniteTimer(cur, now, () => uid('inf'));
+      setTimerState(next);
+      Store.saveTimer(next);
+      broadcastIfHost(next);
+      queueOrPushDomains({ timer: next });
+      return;
+    }
 
     if (cur.status === 'running') {
       if (!canPauseTimer(settingsRef.current.timer)) {
@@ -2343,6 +3676,7 @@ export const App: React.FC = () => {
       const targetEndTime = now + effectiveRem;
       const next: TimerState = {
         ...cur,
+        mode: settings.timer.mode,
         status: 'running',
         remainingMs: effectiveRem,
         durationMs: cur.remainingMs <= 0 ? dur : cur.durationMs,
@@ -2376,6 +3710,7 @@ export const App: React.FC = () => {
 
     if (cur.phase === 'focus' && elapsed >= 1000) {
       savedMs = elapsed;
+      const taskForPartial = activeTaskRef.current;
       const partialSession: Session = {
         id: uid('s'),
         kind: 'focus',
@@ -2385,12 +3720,10 @@ export const App: React.FC = () => {
         ms: elapsed,
         completed: false,
         hardcore: !!settingsRef.current.timer.hardcoreMode,
-        taskId: activeTask ? activeTask.id : null,
-        title: activeTask ? activeTask.title : settingsRef.current.timer.label || 'Focus',
+        taskId: taskForPartial ? taskForPartial.id : null,
+        title: taskForPartial ? taskForPartial.title : settingsRef.current.timer.label || 'Focus',
       };
-      nextSessions = [partialSession, ...sessionsRef.current];
-      setSessions(nextSessions);
-      Store.saveSessions(nextSessions);
+      nextSessions = commitSessions([partialSession, ...sessionsRef.current]);
 
       const statRes = recordPartialFocusStat(nextFocusStats, elapsed, now);
       nextFocusStats = statRes.nextStats;
@@ -2399,11 +3732,39 @@ export const App: React.FC = () => {
     }
 
     return { nextSessions, nextFocusStats, savedMs };
-  }, [activeTask]);
+  }, [commitSessions]);
 
   const handleResetTimer = useCallback(() => {
+    if (isSyncedFollowerLocked()) {
+      addToast('Only the room host can reset the synced timer.', 'err');
+      return;
+    }
+    const cur = timerRef.current;
+    if (settingsRef.current.timer.mode === 'infinite' || cur.mode === 'infinite') {
+      const elapsed = computeInfiniteElapsedMs(cur, Date.now());
+      const doDiscardReset = () => {
+        const next = resetInfiniteTimerState(timerRef.current.cycle || 0);
+        setTimerState(next);
+        Store.saveTimer(next);
+        broadcastIfHost(next);
+        queueOrPushDomains({ timer: next });
+        addToast('Infinite timer reset.');
+      };
+      if (elapsed >= 1000) {
+        askConfirm(
+          'Reset Infinite Timer?',
+          'Discards the current count-up without saving. Click Finish instead to log this session to your stats.',
+          'Discard & Reset',
+          doDiscardReset,
+          true
+        );
+      } else {
+        doDiscardReset();
+      }
+      return;
+    }
     setShowResetSegmentModal(true);
-  }, []);
+  }, [isSyncedFollowerLocked, addToast, askConfirm, broadcastIfHost, queueOrPushDomains]);
 
   const handleRequestResetSegments = useCallback(() => {
     setShowResetSegmentModal(true);
@@ -2509,8 +3870,10 @@ export const App: React.FC = () => {
     const elapsed = Math.max(0, cur.durationMs - rem);
 
     let nextSessions = sessionsRef.current;
+    let addedPartialSession = false;
     // Log interrupted partial segment as completed: false if >= 1 minute (never counts as a completed session)
     if (cur.sessionStartedAt && elapsed >= 60000) {
+      const taskForInterrupted = activeTaskRef.current;
       const interruptedSession: Session = {
         id: uid('s'),
         kind: cur.phase === 'focus' ? 'focus' : 'break',
@@ -2519,12 +3882,11 @@ export const App: React.FC = () => {
         end: now,
         ms: elapsed,
         completed: false,
-        taskId: cur.phase === 'focus' && activeTask ? activeTask.id : null,
-        title: cur.phase === 'focus' ? (activeTask ? activeTask.title : tSettings.label || 'Focus') : '',
+        taskId: cur.phase === 'focus' && taskForInterrupted ? taskForInterrupted.id : null,
+        title: cur.phase === 'focus' ? (taskForInterrupted ? taskForInterrupted.title : tSettings.label || 'Focus') : '',
       };
-      nextSessions = [interruptedSession, ...sessionsRef.current];
-      setSessions(nextSessions);
-      Store.saveSessions(nextSessions);
+      nextSessions = commitSessions([interruptedSession, ...sessionsRef.current]);
+      addedPartialSession = true;
       sync.touch();
     }
 
@@ -2562,14 +3924,22 @@ export const App: React.FC = () => {
     queueOrPushDomains({
       timer: next,
       pomodoro: buildPomodoroSnapshot(curSettings, next),
-      ...(nextSessions !== sessionsRef.current ? { history: { sessions: nextSessions } } : {}),
+      ...(addedPartialSession ? { history: { sessions: nextSessions } } : {}),
     });
-  }, [activeTask, getPhaseDuration, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]);
+  }, [commitSessions, getPhaseDuration, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]);
 
   const handleSkipTimer = useCallback(() => {
+    if (isSyncedFollowerLocked()) {
+      addToast('Only the room host can control the synced timer.', 'err');
+      return;
+    }
     const cur = timerRef.current;
     const curSettings = settingsRef.current;
     const curLang = curSettings.language || 'en';
+    if (curSettings.timer.mode === 'infinite' || cur.mode === 'infinite') {
+      handleFinishInfiniteTimer();
+      return;
+    }
     if (curSettings.timer.hardcoreMode) {
       addToast('Hardcore Mode active — skipping is disabled! Finish the timer or reset.', 'err');
       return;
@@ -2581,10 +3951,17 @@ export const App: React.FC = () => {
       executeSkipTimer,
       false
     );
-  }, [addToast, askConfirm, executeSkipTimer]);
+  }, [isSyncedFollowerLocked, addToast, askConfirm, executeSkipTimer, handleFinishInfiniteTimer]);
 
   const handleSetPhase = useCallback(
     (phase: TimerPhase) => {
+      if (isSyncedFollowerLocked()) {
+        addToast('Only the room host can switch phases in a synced room.', 'err');
+        return;
+      }
+      if (settingsRef.current.timer.mode === 'infinite' || timerRef.current.mode === 'infinite') {
+        return;
+      }
       const cur = timerRef.current;
       if (phase === cur.phase) return;
       const curSettings = settingsRef.current;
@@ -2634,20 +4011,66 @@ export const App: React.FC = () => {
 
       applyPhaseSwitch();
     },
-    [addToast, askConfirm, getPhaseDuration, broadcastIfHost, queueOrPushDomains]
+    [isSyncedFollowerLocked, addToast, askConfirm, getPhaseDuration, broadcastIfHost, queueOrPushDomains]
   );
 
   const handleUpdateSettings = useCallback(
     (nextSettings: Settings, path = '') => {
-      const wasHardcore = !!settingsRef.current.timer.hardcoreMode;
-      const normalized = Store.normSettings(nextSettings);
+      const prevSettings = settingsRef.current;
+      const wasHardcore = !!prevSettings.timer.hardcoreMode;
+      const prevMode = prevSettings.timer.mode;
+
+      let candidate = nextSettings;
+      if (
+        candidate.timer.mode === 'infinite' &&
+        activeRoomRef.current?.timerMode === 'independent'
+      ) {
+        addToast('Infinite Mode cannot be used inside an Independent Study Room. Leave the room or use a Host-Synced room.', 'err');
+        candidate = {
+          ...candidate,
+          timer: { ...candidate.timer, mode: prevMode },
+        };
+      }
+
+      if (!canEnableHardcoreForMode(candidate.timer.mode) && candidate.timer.hardcoreMode) {
+        addToast('Hardcore Mode does not work on Infinite Mode.', 'err');
+        candidate = {
+          ...candidate,
+          timer: enforceInfiniteModeRules(candidate.timer),
+        };
+      }
+
+      const normalized = Store.normSettings(candidate);
       setSettings(normalized);
       Store.saveSettings(normalized);
 
       let nextTimerForSync = timerRef.current;
-      if (!wasHardcore && normalized.timer.hardcoreMode) {
+      let timerUpdated = false;
+
+      if (prevMode !== normalized.timer.mode) {
+        if (normalized.timer.mode === 'infinite') {
+          nextTimerForSync = resetInfiniteTimerState(timerRef.current.cycle || 0);
+          timerUpdated = true;
+        } else {
+          const dur = getPhaseDuration('focus', normalized);
+          nextTimerForSync = {
+            mode: normalized.timer.mode,
+            status: 'idle',
+            phase: 'focus',
+            remainingMs: dur,
+            durationMs: dur,
+            cycle: timerRef.current.cycle || 0,
+            targetEndTime: null,
+            startedAt: null,
+            sessionStartedAt: null,
+            interrupted: false,
+          };
+          timerUpdated = true;
+        }
+      } else if (!wasHardcore && normalized.timer.hardcoreMode) {
         const dur = getPhaseDuration('focus', normalized);
-        const freshHardcoreTimer: TimerState = {
+        nextTimerForSync = {
+          mode: normalized.timer.mode,
           status: 'idle',
           phase: 'focus',
           remainingMs: dur,
@@ -2658,11 +4081,14 @@ export const App: React.FC = () => {
           sessionStartedAt: null,
           interrupted: false,
         };
-        setTimerState(freshHardcoreTimer);
-        Store.saveTimer(freshHardcoreTimer);
-        broadcastIfHost(freshHardcoreTimer);
-        nextTimerForSync = freshHardcoreTimer;
+        timerUpdated = true;
         void loadHumiliationLines();
+      }
+
+      if (timerUpdated) {
+        setTimerState(nextTimerForSync);
+        Store.saveTimer(nextTimerForSync);
+        broadcastIfHost(nextTimerForSync);
       }
 
       if (path !== 'mode') {
@@ -2675,12 +4101,224 @@ export const App: React.FC = () => {
           queueOrPushDomains({
             settings: settingsRef.current,
             pomodoro: buildPomodoroSnapshot(settingsRef.current, nextTimerForSync),
-            ...(!wasHardcore && normalized.timer.hardcoreMode ? { timer: nextTimerForSync } : {}),
+            ...(timerUpdated ? { timer: nextTimerForSync } : {}),
           });
         }, 250);
       }
     },
-    [getPhaseDuration, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]
+    [addToast, getPhaseDuration, broadcastIfHost, queueOrPushDomains, buildPomodoroSnapshot]
+  );
+
+  const cliActionHandlers = React.useMemo<PeakusCliActionHandlers>(
+    () => ({
+      onAddFocusTask: (title, estimateMinutes) => {
+        const cleanTitle = title.trim().slice(0, 140) || 'Focus task';
+        const clampedEst =
+          typeof estimateMinutes === 'number' && Number.isFinite(estimateMinutes)
+            ? Math.max(5, Math.min(240, Math.round(estimateMinutes)))
+            : null;
+        const now = Date.now();
+        const newTask: Task = {
+          id: uid('task'),
+          title: cleanTitle,
+          done: false,
+          createdAt: now,
+          updatedAt: now,
+          estimate: clampedEst,
+          subtasks: [],
+        };
+        const nextTasks = [newTask, ...tasksRef.current];
+        handleUpdateTasksFromQueue(nextTasks);
+        addToast(`Added focus task: ${cleanTitle}`);
+        return `Added "${cleanTitle}"${clampedEst ? ` (~${clampedEst}m)` : ''} to Focus Queue.`;
+      },
+      onCreateTodoItem: (title, priority = 'medium', note) => {
+        const cleanTitle = title.trim().slice(0, 140) || 'Todo item';
+        const now = Date.now();
+        const newTodo: TodoItem = {
+          id: uid('todo'),
+          title: cleanTitle,
+          status: 'todo',
+          note: note ? note.trim().slice(0, 400) : undefined,
+          done: false,
+          priority,
+          tags: [],
+          subtasks: [],
+          remindAt: null,
+          createdAt: now,
+          updatedAt: now,
+        };
+        const nextTodos = [newTodo, ...todosRef.current];
+        handleUpdateTodos(nextTodos);
+        addToast(`Added todo: ${cleanTitle}`);
+        return `Created [${priority}] to-do "${cleanTitle}".`;
+      },
+      onAppendToNotes: text => {
+        handleAppendCalcToNotes(text);
+        addToast('Saved note from Peakus CLI');
+      },
+      onConfigurePomodoro: ({ focusMinutes, shortBreakMinutes, longBreakMinutes, label }) => {
+        const cur = settingsRef.current;
+        if (cur.timer.hardcoreMode) {
+          throw new Error('Cannot alter timer settings while Hardcore Mode is locked ON.');
+        }
+        const nextFocus =
+          typeof focusMinutes === 'number' && Number.isFinite(focusMinutes)
+            ? Math.max(1, Math.min(180, Math.round(focusMinutes)))
+            : cur.timer.focus;
+        const nextShort =
+          typeof shortBreakMinutes === 'number' && Number.isFinite(shortBreakMinutes)
+            ? Math.max(1, Math.min(60, Math.round(shortBreakMinutes)))
+            : cur.timer.short;
+        const nextLong =
+          typeof longBreakMinutes === 'number' && Number.isFinite(longBreakMinutes)
+            ? Math.max(1, Math.min(90, Math.round(longBreakMinutes)))
+            : cur.timer.long;
+        const nextLabel =
+          typeof label === 'string' && label.trim() ? label.trim().slice(0, 80) : cur.timer.label;
+        handleUpdateSettings(
+          {
+            ...cur,
+            timer: {
+              ...cur.timer,
+              focus: nextFocus,
+              short: nextShort,
+              long: nextLong,
+              label: nextLabel,
+            },
+          },
+          'timer'
+        );
+        addToast(`Timer updated: ${nextFocus}/${nextShort}/${nextLong}m`);
+        return `Pomodoro configured to ${nextFocus}m focus · ${nextShort}m short · ${nextLong}m long (${nextLabel}).`;
+      },
+      onGetPeakusState: () => {
+        const curSettings = settingsRef.current;
+        const cs = computedStatsRef.current;
+        const ps = profileSnapshotRef.current;
+        const bg = curSettings.modes?.[curSettings.mode]?.bg;
+        const themeLabel =
+          bg?.kind === 'scene' && bg.id ? `${curSettings.mode} / ${bg.id}` : curSettings.mode;
+        return buildPeakusStateSnapshot({
+          tasks: tasksRef.current.filter(item => !item.deleted),
+          todos: todosRef.current,
+          notes: notesRef.current || '',
+          timer: timerRef.current,
+          timerSettings: curSettings.timer,
+          activeTaskId: activeTaskRef.current?.id || null,
+          stats: {
+            todayFocusMs: cs.todayFocusMs,
+            totalFocusMs: cs.totalFocusMs,
+            completedSessions: cs.completedFocusSessionsCount,
+            streakCount: cs.currentStreak,
+          },
+          bounty: ps.bounty ?? 100000,
+          bountyTier: ps.bountyTier ?? 'Rookie',
+          themeLabel,
+        });
+      },
+      onUpdateTodoItem: args => {
+        const { nextTodos, summary } = applyUpdateTodoItem(todosRef.current, args);
+        handleUpdateTodos(nextTodos);
+        addToast(summary);
+        return summary;
+      },
+      onDeleteTodoItem: args => {
+        const { nextTodos, summary } = applyDeleteTodoItem(todosRef.current, args);
+        handleUpdateTodos(nextTodos);
+        addToast(summary);
+        return summary;
+      },
+      onUpdateFocusTask: args => {
+        const { nextTasks, summary } = applyUpdateFocusTask(
+          tasksRef.current.filter(item => !item.deleted),
+          args
+        );
+        const deletedTasks = tasksRef.current.filter(item => item.deleted);
+        handleUpdateTasksFromQueue([...nextTasks, ...deletedTasks]);
+        addToast(summary);
+        return summary;
+      },
+      onDeleteFocusTask: args => {
+        const { nextTasks, summary } = applyDeleteFocusTask(
+          tasksRef.current.filter(item => !item.deleted),
+          args
+        );
+        const deletedTasks = tasksRef.current.filter(item => item.deleted);
+        handleUpdateTasksFromQueue([...nextTasks, ...deletedTasks]);
+        addToast(summary);
+        return summary;
+      },
+      onReplaceNotes: text => {
+        const cleaned = typeof text === 'string' ? text : '';
+        handleUpdateNotes(cleaned);
+        const summary = cleaned.trim()
+          ? `Replaced Quick Notes (${cleaned.length} chars).`
+          : 'Cleared Quick Notes.';
+        addToast(summary);
+        return summary;
+      },
+      onControlPomodoro: args => {
+        const curTimer = timerRef.current;
+        const curSettings = settingsRef.current;
+        const { nextTimer, actionTaken, summary } = applyControlPomodoroAction(
+          curTimer,
+          curSettings.timer,
+          phase => getPhaseDuration(phase, curSettings),
+          args
+        );
+
+        let savedResetHistory: ReturnType<typeof saveElapsedFocusBeforeReset> | null = null;
+        if (actionTaken === 'reset') {
+          savedResetHistory = saveElapsedFocusBeforeReset(curTimer);
+          flowExtendedRef.current = false;
+          pendingBreakRef.current = null;
+          setShowFlowPrompt(false);
+        } else if (actionTaken === 'switch' || (actionTaken === 'start' && nextTimer.phase !== curTimer.phase)) {
+          flowExtendedRef.current = false;
+          pendingBreakRef.current = null;
+          setShowFlowPrompt(false);
+        }
+
+        setTimerState(nextTimer);
+        Store.saveTimer(nextTimer);
+        broadcastIfHost(nextTimer);
+
+        if (savedResetHistory && savedResetHistory.savedMs >= 1000) {
+          queueOrPushDomains({
+            timer: nextTimer,
+            history: { sessions: savedResetHistory.nextSessions },
+            pomodoro: buildPomodoroSnapshot(
+              curSettings,
+              nextTimer,
+              savedResetHistory.nextFocusStats
+            ),
+          });
+        } else {
+          queueOrPushDomains({
+            timer: nextTimer,
+            pomodoro: buildPomodoroSnapshot(curSettings, nextTimer),
+          });
+        }
+
+        addToast(summary);
+        return summary;
+      },
+    }),
+    [
+      handleAppendCalcToNotes,
+      handleUpdateNotes,
+      handleUpdateSettings,
+      handleUpdateTasksFromQueue,
+      handleUpdateTodos,
+      getPhaseDuration,
+      saveElapsedFocusBeforeReset,
+      broadcastIfHost,
+      queueOrPushDomains,
+      buildPomodoroSnapshot,
+      isLocalPreviewBypass,
+      addToast,
+    ]
   );
 
   const executeQuitHardcore = useCallback(async () => {
@@ -2788,6 +4426,7 @@ export const App: React.FC = () => {
         calculatorOpen ||
         todoOpen ||
         weatherOpen ||
+        cliOpen ||
         roomsOpen ||
         confirmModal?.open ||
         humiliationModal.open
@@ -2826,6 +4465,7 @@ export const App: React.FC = () => {
     calculatorOpen,
     todoOpen,
     weatherOpen,
+    cliOpen,
     roomsOpen,
     confirmModal,
   ]);
@@ -2967,6 +4607,13 @@ export const App: React.FC = () => {
         setMusicOpen(false);
         setSettingsOpen(false);
         handleToggleToolWindow('pdfStudio');
+      } else if (k === 'k') {
+        e.preventDefault();
+        setTasksOpen(false);
+        setSoundsOpen(false);
+        setMusicOpen(false);
+        setSettingsOpen(false);
+        handleToggleToolWindow('peakusCli');
       }
     };
     window.addEventListener('keydown', handleKey);
@@ -3183,6 +4830,7 @@ export const App: React.FC = () => {
     return (
       <>
         <AuthGatewayModal onToast={addToast} lang={lang} />
+        <OfflineIndicator />
         <ToastList
           toasts={toasts}
           onRemove={id => setToasts(prev => prev.filter(item => item.id !== id))}
@@ -3264,6 +4912,7 @@ export const App: React.FC = () => {
         timerState={timerState}
         onToggleTimer={handleToggleTimer}
         onResetTimer={handleResetTimer}
+        onFinishInfiniteTimer={handleFinishInfiniteTimer}
         onResetSegments={handleRequestResetSegments}
         onSkipTimer={handleSkipTimer}
         onSetPhase={handleSetPhase}
@@ -3379,13 +5028,24 @@ export const App: React.FC = () => {
           setSettingsOpen(false);
           handleOpenOrRestoreToolWindow('pdfStudio');
         }}
+        peakusCliOpen={cliOpen}
+        onOpenPeakusCli={() => {
+          setTasksOpen(false);
+          setSoundsOpen(false);
+          setMusicOpen(false);
+          setRoomsOpen(false);
+          setSettingsOpen(false);
+          handleOpenOrRestoreToolWindow('peakusCli');
+        }}
         weatherSummary={weatherSummary}
         desktopWindows={desktopWindows}
         focusedToolWindow={focusedToolWindow}
         onDockWindowClick={handleDockWindowClick}
         roomChatOpen={roomChatOpen && !!currentRoomCode && !!activeRoom}
         onOpenRoomChat={handleToggleRoomChatWindow}
-        seasonLevel={seasonLevel}
+        bounty={profileSnapshot.bounty ?? 100000}
+        bountyTier={profileSnapshot.bountyTier ?? 'Rookie'}
+        bountyProgressRatio={bountyTierProgress.progressPercent / 100}
         activeRoomSpace={activeRoom?.sharedSpace}
         onSelectSpace={handleSelectRoomSpace}
         spaceMuted={roomSpaceMuted}
@@ -3517,6 +5177,7 @@ export const App: React.FC = () => {
               isMobileActive={isMobileActive}
               viewportW={viewport.width}
               animationsDisabled={settings.appearance.animation === 'off'}
+              framelessCli={winId === 'peakusCli'}
               onFocus={handleFocusWindow}
               onMinimize={handleMinimizeWindow}
               onToggleMaximize={handleToggleMaximizeWindow}
@@ -3573,6 +5234,8 @@ export const App: React.FC = () => {
                   onClose={() => handleCloseWindow('weather')}
                   onToast={addToast}
                   onWeatherSummaryChange={setWeatherSummary}
+                  nowMode={isEffectiveNowMode(settings.clock.nowMode, activeRoom?.nowMode)}
+                  clockStyle={settings.clock.style}
                 />
               )}
               {winId === 'studyTube' && (
@@ -3595,6 +5258,40 @@ export const App: React.FC = () => {
                   onAppendToNotes={handleAppendCalcToNotes}
                 />
               )}
+              {winId === 'peakusCli' && (
+                <PeakusCliPopover
+                  open={winState.isOpen && !winState.isMinimized}
+                  isFocused={isFocused && !winState.isMinimized}
+                  animationsDisabled={settings.appearance.animation === 'off'}
+                  onClose={() => handleCloseWindow('peakusCli')}
+                  onOpenCliConfig={() => {
+                    setRequestedSettingsSection('cli');
+                    setSettingsOpen(true);
+                  }}
+                  userName={
+                    settings.name?.trim() ||
+                    currentUser?.displayName?.trim() ||
+                    currentUser?.email?.split('@')[0] ||
+                    'focus'
+                  }
+                  bounty={profileSnapshot.bounty ?? 100000}
+                  bountyTier={profileSnapshot.bountyTier ?? 'Rookie'}
+                  themeLabel={(() => {
+                    const bg = settings.modes?.[settings.mode]?.bg;
+                    return bg?.kind === 'scene' && bg.id
+                      ? `${settings.mode} / ${bg.id}`
+                      : settings.mode;
+                  })()}
+                  notes={notes}
+                  tasks={tasks}
+                  todos={todos}
+                  todayFocusMs={computedStats.todayFocusMs}
+                  streakCount={streakCount}
+                  timerSettings={settings.timer}
+                  actions={cliActionHandlers}
+                  onToast={addToast}
+                />
+              )}
               {winId === 'roomChat' && (
                 <RoomChatPopover
                   open={winState.isOpen && !winState.isMinimized}
@@ -3602,7 +5299,7 @@ export const App: React.FC = () => {
                   room={activeRoom}
                   members={roomMembers}
                   messages={roomMessages}
-                  userLevel={seasonLevel.level}
+                  userBountyTier={profileSnapshot.bountyTier ?? 'Rookie'}
                   chatMuted={roomChatMuted}
                   onToggleChatMuted={handleToggleRoomChatMuted}
                   breakOnlyAlerts={roomBreakOnlyChat}
@@ -3610,6 +5307,8 @@ export const App: React.FC = () => {
                   onMarkChatRead={handleMarkRoomChatRead}
                   onOpenFullRooms={() => setRoomsOpen(true)}
                   onToast={addToast}
+                  nowMode={!!settings.clock.nowMode}
+                  clockStyle={settings.clock.style}
                   onSendLocalDemoMessage={(text, type) => {
                     setRoomMessages(prev => [
                       ...prev,
@@ -3726,9 +5425,11 @@ export const App: React.FC = () => {
         }}
         sessions={sessions}
         onUpdateSessions={next => {
-          setSessions(next);
-          Store.saveSessions(next);
-          queueOrPushDomains({ history: { sessions: next } });
+          const committed = commitSessions(next, {
+            trackDeletions: true,
+            clearedAll: next.length === 0 && sessionsRef.current.length > 0,
+          });
+          queueOrPushDomains({ history: { sessions: committed } });
         }}
         onToast={addToast}
         onConfirm={askConfirm}
@@ -3740,15 +5441,29 @@ export const App: React.FC = () => {
         activeTask={activeTask}
         currentRoomCode={currentRoomCode}
         onJoinedRoom={code => {
+          const joinedTs = Date.now();
+          myRoomJoinedAtRef.current = joinedTs;
+          setRoomJoinedAtState(joinedTs);
           setCurrentRoomCode(code);
-          setLastRoomReadAt(Date.now());
+          setLastRoomReadAt(joinedTs);
         }}
         onLeftRoom={() => {
+          const wasSyncedInfiniteFollower =
+            activeRoomRef.current?.timerMode === 'synced' &&
+            activeRoomRef.current?.timer?.mode === 'infinite' &&
+            activeRoomRef.current.hostId !== auth.currentUser?.uid;
+          myRoomJoinedAtRef.current = null;
+          setRoomJoinedAtState(null);
           setCurrentRoomCode(null);
           setActiveRoom(null);
           setRoomMembers([]);
           setRoomMessages([]);
           setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
+          if (wasSyncedInfiniteFollower) {
+            const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+            setTimerState(resetNext);
+            Store.saveTimer(resetNext);
+          }
         }}
         activeRoom={activeRoom}
         roomMembers={roomMembers}
@@ -3768,7 +5483,9 @@ export const App: React.FC = () => {
             },
             'timer.hardcoreMode'
           );
-          addToast('🔥 Hardcore Mode activated — lock in for 4 sessions!');
+          if (settingsRef.current.timer.mode !== 'infinite') {
+            addToast('🔥 Hardcore Mode activated — lock in for 4 sessions!');
+          }
         }}
         ownRoomTaskText={ownRoomTaskText}
         ownRoomTaskDone={ownRoomTaskDone}
@@ -3780,7 +5497,8 @@ export const App: React.FC = () => {
         onRequestQuitHardcore={handleRequestQuitHardcore}
         roomChatWindowOpen={roomChatOpen}
         onPopoutRoomChat={handlePopoutRoomChat}
-        userLevel={seasonLevel.level}
+        userLevel={profileFlexStats.level}
+        bountyRecord={bountyRecord}
         profileSnapshot={profileSnapshot}
         followRoomSpace={followRoomSpace}
         onToggleFollowRoomSpace={() => setFollowRoomSpace(prev => !prev)}
@@ -3789,6 +5507,10 @@ export const App: React.FC = () => {
         onToggleSpaceMuted={handleToggleSpaceMuted}
         onChangeSpaceVolume={handleChangeSpaceVolume}
         onSelectRoomSpace={handleSelectRoomSpace}
+        onToggleRoomNowMode={handleToggleRoomNowMode}
+        onFinishInfiniteTimer={handleFinishInfiniteTimer}
+        onToggleSyncedRoomTimer={handleToggleTimer}
+        roomJoinedAt={roomJoinedAtState}
       />
 
       {/* Study Room Modal (Opened directly from dock Rooms button / Stage pill / G) */}
@@ -3816,7 +5538,9 @@ export const App: React.FC = () => {
             },
             'timer.hardcoreMode'
           );
-          addToast('🔥 Hardcore Mode activated — lock in for 4 sessions!');
+          if (settingsRef.current.timer.mode !== 'infinite') {
+            addToast('🔥 Hardcore Mode activated — lock in for 4 sessions!');
+          }
         }}
         ownTaskText={ownRoomTaskText}
         ownTaskDone={ownRoomTaskDone}
@@ -3830,24 +5554,45 @@ export const App: React.FC = () => {
         onToast={addToast}
         currentRoomCode={currentRoomCode}
         onJoinedRoom={code => {
+          const joinedTs = Date.now();
+          myRoomJoinedAtRef.current = joinedTs;
+          setRoomJoinedAtState(joinedTs);
           setCurrentRoomCode(code);
-          setLastRoomReadAt(Date.now());
+          setLastRoomReadAt(joinedTs);
           setPendingInviteRoomCode(null);
         }}
         onLeftRoom={() => {
+          const wasSyncedInfiniteFollower =
+            activeRoomRef.current?.timerMode === 'synced' &&
+            activeRoomRef.current?.timer?.mode === 'infinite' &&
+            activeRoomRef.current.hostId !== auth.currentUser?.uid;
+          myRoomJoinedAtRef.current = null;
+          setRoomJoinedAtState(null);
           setCurrentRoomCode(null);
           setActiveRoom(null);
           setRoomMembers([]);
           setRoomMessages([]);
           setDesktopWindows(prev => closeWindow(prev, 'roomChat'));
+          if (wasSyncedInfiniteFollower) {
+            const resetNext = resetInfiniteTimerState(timerRef.current.cycle || 0);
+            setTimerState(resetNext);
+            Store.saveTimer(resetNext);
+          }
         }}
         roomChatWindowOpen={roomChatOpen}
         onPopoutChatWindow={handlePopoutRoomChat}
-        userLevel={seasonLevel.level}
+        userLevel={profileFlexStats.level}
         profileSnapshot={profileSnapshot}
         onUpdateSettingsName={name =>
           handleUpdateSettings({ ...settingsRef.current, name }, 'name')
         }
+        isInfiniteMode={settings.timer.mode === 'infinite'}
+        nowMode={!!settings.clock.nowMode}
+        clockStyle={settings.clock.style}
+        onToggleRoomNowMode={handleToggleRoomNowMode}
+        onFinishInfiniteTimer={handleFinishInfiniteTimer}
+        onToggleSyncedRoomTimer={handleToggleTimer}
+        roomJoinedAt={roomJoinedAtState}
       />
 
       {/* Floating Room Reaction / Nudge Pop */}
@@ -3905,6 +5650,7 @@ export const App: React.FC = () => {
       <FlowPromptModal
         open={showFlowPrompt}
         language={lang}
+        variant={getFlowPromptVariant(settings.timer.mode)}
         onContinue={handleContinueFlow}
         onCancel={handleCancelFlow}
       />
@@ -3916,6 +5662,9 @@ export const App: React.FC = () => {
           onClose={() => setShowProPrank(false)}
         />
       )}
+
+      {/* Offline Connectivity Indicator */}
+      <OfflineIndicator />
 
       {/* Toasts */}
       <ToastList

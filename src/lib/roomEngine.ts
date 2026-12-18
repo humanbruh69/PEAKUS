@@ -1,6 +1,9 @@
 import { normalizeRoomCode } from './studyRooms';
 
+import type { FirestoreRunRange, InfiniteFinishEvent } from './infiniteEngine';
+
 export interface RoomTimerSnapshot {
+  mode?: 'pomodoro' | 'countdown' | 'infinite';
   status: string;
   phase: string;
   remainingMs: number;
@@ -8,15 +11,24 @@ export interface RoomTimerSnapshot {
   cycle: number;
   startedAt: number | null;
   targetEndTime?: number | null;
+  elapsedMs?: number;
+  runs?: Array<[number, number] | FirestoreRunRange>;
+  runStart?: number | null;
+  sessionId?: string | null;
+  finishEvent?: InfiniteFinishEvent | null;
 }
 
 export interface RoomMemberLike {
   userId: string;
   displayName: string;
   status: 'focusing' | 'break' | 'idle';
+  timerMode?: 'pomodoro' | 'countdown' | 'infinite';
   timerPhase?: 'focus' | 'short' | 'long';
   timerRemainingMs?: number;
   timerTargetEndAt?: number | null;
+  timerElapsedMs?: number;
+  timerRunStart?: number | null;
+  nowMode?: boolean;
   todayFocusMs: number;
   isHost: boolean;
   joinedAt: number;
@@ -54,19 +66,30 @@ export function computeSyncedTimerDisplay(
   timer: RoomTimerSnapshot | null | undefined,
   now = Date.now()
 ): {
+  mode: 'pomodoro' | 'countdown' | 'infinite';
   status: 'idle' | 'running' | 'paused';
   phase: 'focus' | 'short' | 'long';
   remainingMs: number;
   durationMs: number;
+  elapsedMs: number;
   cycle: number;
   startedAt: number | null;
   targetEndTime: number | null;
+  runStart: number | null;
 } | null {
   if (!timer) return null;
+  const mode: 'pomodoro' | 'countdown' | 'infinite' =
+    timer.mode === 'infinite' ? 'infinite' : timer.mode === 'countdown' ? 'countdown' : 'pomodoro';
   const status: 'idle' | 'running' | 'paused' =
     timer.status === 'running' ? 'running' : timer.status === 'paused' ? 'paused' : 'idle';
   const phase: 'focus' | 'short' | 'long' =
-    timer.phase === 'short' ? 'short' : timer.phase === 'long' ? 'long' : 'focus';
+    mode === 'infinite'
+      ? 'focus'
+      : timer.phase === 'short'
+      ? 'short'
+      : timer.phase === 'long'
+      ? 'long'
+      : 'focus';
 
   let remainingMs = Math.max(0, Number(timer.remainingMs) || 0);
   const targetEndTime =
@@ -74,18 +97,40 @@ export function computeSyncedTimerDisplay(
       ? timer.targetEndTime
       : null;
 
-  if (status === 'running' && targetEndTime !== null) {
+  if (mode !== 'infinite' && status === 'running' && targetEndTime !== null) {
     remainingMs = Math.max(0, targetEndTime - now);
   }
 
+  let baseElapsed = Math.max(0, Number(timer.elapsedMs) || 0);
+  if (Array.isArray(timer.runs) && timer.runs.length > 0) {
+    baseElapsed = timer.runs.reduce((acc, r) => {
+      const s = Array.isArray(r) ? Number(r[0]) : Number((r as FirestoreRunRange).s);
+      const e = Array.isArray(r) ? Number(r[1]) : Number((r as FirestoreRunRange).e);
+      return Number.isFinite(s) && Number.isFinite(e) && e >= s ? acc + (e - s) : acc;
+    }, 0);
+  }
+  const runStart =
+    mode === 'infinite' && status === 'running' && typeof timer.runStart === 'number' && timer.runStart > 0
+      ? timer.runStart
+      : mode === 'infinite' && status === 'running' && typeof timer.startedAt === 'number' && timer.startedAt > 0
+      ? timer.startedAt
+      : null;
+  const elapsedMs =
+    mode === 'infinite' && status === 'running' && runStart !== null
+      ? baseElapsed + Math.max(0, now - runStart)
+      : baseElapsed;
+
   return {
+    mode,
     status,
     phase,
-    remainingMs,
-    durationMs: Math.max(1000, Number(timer.durationMs) || remainingMs || 25 * 60000),
+    remainingMs: mode === 'infinite' ? 0 : remainingMs,
+    durationMs: mode === 'infinite' ? 0 : Math.max(1000, Number(timer.durationMs) || remainingMs || 25 * 60000),
+    elapsedMs,
     cycle: Math.max(0, Number(timer.cycle) || 0),
     startedAt: timer.startedAt ?? null,
-    targetEndTime,
+    targetEndTime: mode === 'infinite' ? null : targetEndTime,
+    runStart,
   };
 }
 
@@ -150,17 +195,41 @@ export function formatCompactTimer(ms: number): string {
 }
 
 export interface MemberLiveCountdown {
+  mode?: 'pomodoro' | 'countdown' | 'infinite';
   phase: 'focus' | 'short' | 'long';
   remainingMs: number;
+  elapsedMs?: number;
   overtimeMs: number;
   isRunning: boolean;
   isBreakOvertime: boolean;
 }
 
 export function computeMemberLiveCountdown(
-  member: Pick<RoomMemberLike, 'status' | 'timerPhase' | 'timerRemainingMs' | 'timerTargetEndAt'>,
+  member: Pick<
+    RoomMemberLike,
+    'status' | 'timerMode' | 'timerPhase' | 'timerRemainingMs' | 'timerTargetEndAt' | 'timerElapsedMs' | 'timerRunStart'
+  >,
   now = Date.now()
 ): MemberLiveCountdown | null {
+  if (member.timerMode === 'infinite') {
+    const baseElapsed = Math.max(0, Number(member.timerElapsedMs) || 0);
+    const isRunning = member.status === 'focusing';
+    const elapsedMs =
+      isRunning && typeof member.timerRunStart === 'number' && member.timerRunStart > 0
+        ? baseElapsed + Math.max(0, now - member.timerRunStart)
+        : baseElapsed;
+    if (!isRunning && elapsedMs <= 0) return null;
+    return {
+      mode: 'infinite',
+      phase: 'focus',
+      remainingMs: 0,
+      elapsedMs,
+      overtimeMs: 0,
+      isRunning,
+      isBreakOvertime: false,
+    };
+  }
+
   const phase: 'focus' | 'short' | 'long' =
     member.timerPhase === 'short' || member.timerPhase === 'long'
       ? member.timerPhase

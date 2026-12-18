@@ -11,6 +11,12 @@ import {
   sanitizeDopamineStats,
   type DopamineProfileStats,
 } from './dopamineEngine';
+import {
+  clearOfflineOutboxDomains,
+  clearUserOfflineOutbox,
+  getUserOutboxPendingCount,
+  markOfflineOutboxDomains,
+} from './offlineSyncOutbox';
 
 export enum OperationType {
   CREATE = 'create',
@@ -88,24 +94,47 @@ export type CloudSyncDomain =
   | 'displayName';
 
 export interface CloudSyncStatusState {
-  status: 'idle' | 'syncing' | 'synced' | 'error';
+  status: 'idle' | 'syncing' | 'synced' | 'offline' | 'error';
   lastSyncedAt: number | null;
   lastError: string | null;
+  pendingCount: number;
+  isOnline: boolean;
+}
+
+export function isBrowserOnline(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false;
 }
 
 const syncStatusListeners = new Set<(s: CloudSyncStatusState) => void>();
 let currentSyncStatus: CloudSyncStatusState = {
-  status: 'idle',
+  status: isBrowserOnline() ? 'idle' : 'offline',
   lastSyncedAt: null,
   lastError: null,
+  pendingCount: 0,
+  isOnline: isBrowserOnline(),
 };
 
-function updateSyncStatus(partial: Partial<CloudSyncStatusState>): void {
+export function updateSyncStatus(partial: Partial<CloudSyncStatusState>): void {
   currentSyncStatus = { ...currentSyncStatus, ...partial };
   syncStatusListeners.forEach(fn => {
     try {
       fn(currentSyncStatus);
     } catch {}
+  });
+}
+
+export function refreshOfflineSyncStatus(userId?: string | null): void {
+  const online = isBrowserOnline();
+  const uid = userId ?? auth?.currentUser?.uid ?? null;
+  const pendingCount = getUserOutboxPendingCount(uid);
+  updateSyncStatus({
+    isOnline: online,
+    pendingCount,
+    ...(online
+      ? currentSyncStatus.status === 'offline'
+        ? { status: pendingCount > 0 ? 'syncing' : 'idle', lastError: null }
+        : {}
+      : { status: 'offline', lastError: null }),
   });
 }
 
@@ -129,7 +158,13 @@ let writeChain: Promise<void> = Promise.resolve();
 export function resetCloudDomainTracking(): void {
   domainInFlight.clear();
   domainCooldownUntil.clear();
-  updateSyncStatus({ status: 'idle', lastSyncedAt: null, lastError: null });
+  updateSyncStatus({
+    status: isBrowserOnline() ? 'idle' : 'offline',
+    lastSyncedAt: null,
+    lastError: null,
+    pendingCount: 0,
+    isOnline: isBrowserOnline(),
+  });
 }
 
 export function markDomainWriteStarted(domains: CloudSyncDomain[]): void {
@@ -445,6 +480,8 @@ export function clearLocalDeviceWorkspace(): void {
       localStorage.removeItem('peakus.studybot.messages');
       localStorage.removeItem('peakus.focus_stats.v1');
       localStorage.removeItem('peakus.room_code');
+      localStorage.removeItem('peakus.bounty_state.v1');
+      clearUserOfflineOutbox();
     }
       Store.saveFocusStats({});
       Store.saveDopamineStats(DEFAULT_DOPAMINE_STATS);
@@ -517,9 +554,27 @@ export async function pushCloudDomains(
   );
   if (domains.length === 0) return true;
 
+  // Always queue into durable offline outbox first so abrupt reloads/disconnects never lose domains.
+  markOfflineOutboxDomains(userId, domains);
+
+  if (!isBrowserOnline()) {
+    updateSyncStatus({
+      status: 'offline',
+      isOnline: false,
+      lastError: null,
+      pendingCount: getUserOutboxPendingCount(userId),
+    });
+    return false;
+  }
+
   const path = `users/${userId}`;
   markDomainWriteStarted(domains);
-  updateSyncStatus({ status: 'syncing', lastError: null });
+  updateSyncStatus({
+    status: 'syncing',
+    isOnline: true,
+    lastError: null,
+    pendingCount: getUserOutboxPendingCount(userId),
+  });
 
   let succeeded = false;
   const runWrite = async () => {
@@ -527,13 +582,29 @@ export async function pushCloudDomains(
       const userRef = doc(db, 'users', userId);
       await setDoc(userRef, payload, { merge: true });
       succeeded = true;
-      updateSyncStatus({ status: 'synced', lastSyncedAt: Date.now(), lastError: null });
+      clearOfflineOutboxDomains(userId, domains);
+      updateSyncStatus({
+        status: 'synced',
+        isOnline: true,
+        lastSyncedAt: Date.now(),
+        lastError: null,
+        pendingCount: getUserOutboxPendingCount(userId),
+      });
     } catch (err) {
+      // Keep domains marked in offline outbox so reconnect/retry flushes them cleanly.
+      markOfflineOutboxDomains(userId, domains);
       const errInfo = buildFirestoreErrorInfo(err, OperationType.WRITE, path);
       console.error('Firestore Error: ', JSON.stringify(errInfo));
+      const onlineNow = isBrowserOnline();
       updateSyncStatus({
-        status: 'error',
-        lastError: err instanceof Error ? err.message : 'Cloud sync failed.',
+        status: onlineNow ? 'error' : 'offline',
+        isOnline: onlineNow,
+        lastError: onlineNow
+          ? err instanceof Error
+            ? err.message
+            : 'Cloud sync failed.'
+          : null,
+        pendingCount: getUserOutboxPendingCount(userId),
       });
     } finally {
       markDomainWriteFinished(domains);
@@ -649,9 +720,13 @@ export function subscribeToCloud(
         }
 
         const data = snap.data() as CloudUserData;
+        const pendingCount = getUserOutboxPendingCount(userId);
+        const online = isBrowserOnline();
         updateSyncStatus({
-          status: hasPendingWrites ? 'syncing' : 'synced',
-          ...(hasPendingWrites ? {} : { lastSyncedAt: Date.now(), lastError: null }),
+          status: !online ? 'offline' : hasPendingWrites ? 'syncing' : 'synced',
+          isOnline: online,
+          pendingCount,
+          ...(hasPendingWrites || !online ? {} : { lastSyncedAt: Date.now(), lastError: null }),
         });
 
         if (handlers.onLoaded) {

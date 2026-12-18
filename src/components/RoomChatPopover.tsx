@@ -8,7 +8,11 @@ import {
   type RoomMessage,
   type StudyRoom,
 } from '../lib/studyRooms';
-import { LevelBadge } from './LevelBadge';
+import { BountyTierBadge } from './BountyTierBadge';
+import type { BountyTierName } from '../lib/bountyConfig';
+import { getBountyTier } from '../lib/bountyEngine';
+import type { ClockStyle } from '../types';
+import { getClockFontInlineStyle, isEffectiveNowMode } from '../lib/clockDisplay';
 
 interface RoomChatPopoverProps {
   open: boolean;
@@ -16,7 +20,7 @@ interface RoomChatPopoverProps {
   room: StudyRoom | null;
   members: RoomMember[];
   messages: RoomMessage[];
-  userLevel?: number;
+  userBountyTier?: BountyTierName;
   chatMuted: boolean;
   onToggleChatMuted: () => void;
   breakOnlyAlerts: boolean;
@@ -25,6 +29,8 @@ interface RoomChatPopoverProps {
   onOpenFullRooms: () => void;
   onToast: (msg: string, type?: 'err' | '') => void;
   onSendLocalDemoMessage?: (text: string, type: 'chat' | 'reaction') => void;
+  nowMode?: boolean;
+  clockStyle?: ClockStyle;
 }
 
 const COMPACT_REACTIONS = [
@@ -41,7 +47,7 @@ export const RoomChatPopover: React.FC<RoomChatPopoverProps> = ({
   room,
   members,
   messages,
-  userLevel = 1,
+  userBountyTier = 'Rookie',
   chatMuted,
   onToggleChatMuted,
   breakOnlyAlerts,
@@ -50,7 +56,11 @@ export const RoomChatPopover: React.FC<RoomChatPopoverProps> = ({
   onOpenFullRooms,
   onToast,
   onSendLocalDemoMessage,
+  nowMode = false,
+  clockStyle = 'bold',
 }) => {
+  const effectiveNow = isEffectiveNowMode(nowMode, room?.nowMode);
+  const nowFontStyle = effectiveNow ? getClockFontInlineStyle(clockStyle) : undefined;
   const { triggerKeystroke, triggerUiClick } = useDopamine();
   const [chatInput, setChatInput] = useState('');
   const [sending, setSending] = useState(false);
@@ -211,7 +221,12 @@ export const RoomChatPopover: React.FC<RoomChatPopoverProps> = ({
             const isNudge = msg.type === 'nudge';
             const isReaction = msg.type === 'reaction';
             const senderMember = members.find(m => m.userId === msg.senderId);
-            const senderLevel = senderMember?.level ?? (isYou ? userLevel : undefined);
+            const senderTier =
+              senderMember?.bountyTier ??
+              (isYou ? userBountyTier : undefined) ??
+              (typeof senderMember?.bounty === 'number'
+                ? getBountyTier(senderMember.bounty, senderMember.totalFocusHours || 0)
+                : undefined);
 
             if (isSystem) {
               return (
@@ -233,15 +248,15 @@ export const RoomChatPopover: React.FC<RoomChatPopoverProps> = ({
               <div key={msg.id} className={`rc-msg-row ${isYou ? 'is-you' : ''}`}>
                 <div className="rc-msg-meta">
                   <span>{msg.senderName}</span>
-                  {typeof senderLevel === 'number' && (
-                    <LevelBadge level={senderLevel} size="xs" />
-                  )}
+                  {senderTier && <BountyTierBadge tier={senderTier} size="xs" />}
                   <span aria-hidden="true">·</span>
-                  <span className="tabular-nums">
-                    {new Date(msg.createdAt).toLocaleTimeString([], {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                  <span className="tabular-nums" style={nowFontStyle}>
+                    {effectiveNow
+                      ? 'NOW'
+                      : new Date(msg.createdAt).toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
                   </span>
                 </div>
                 <div

@@ -10,11 +10,22 @@ import { selectStageQuote } from '../lib/toxicQuotes';
 import { GOD_MODE_QUOTE_TAG } from '../lib/todoEngine';
 import { AmbientTimer } from './AmbientTimer';
 import { FlipClockDigits } from './FlipClockDigits';
+import {
+  formatTimeDisplay,
+  isEffectiveNowMode,
+  NOW_DISPLAY_TEXT,
+} from '../lib/clockDisplay';
+import {
+  computeInfiniteElapsedMs,
+  formatCountUpClock,
+} from '../lib/infiniteEngine';
 import type { PomodoroPreset } from '../lib/presets';
 import { resolveTallyEmojis } from '../lib/tallyThemes';
 import type { StudyRoom, RoomMember } from '../lib/studyRooms';
 import { formatTemperature, type WeatherSummary } from '../lib/weatherEngine';
-import type { SeasonLevelSummary } from '../lib/levelEngine';
+import type { BountyTierName } from '../lib/bountyConfig';
+import { formatCompactBountyNumber, formatPosterBounty } from '../lib/bountyEngine';
+import { PWAInstallButton } from './PWAInstallButton';
 import {
   ALL_TOOL_WINDOW_IDS,
   TOOL_WINDOW_META,
@@ -41,14 +52,19 @@ interface StageProps {
   activeTask?: Task;
   onRenameTask?: (id: string, newTitle: string) => void;
   timerState: {
+    mode?: 'pomodoro' | 'countdown' | 'infinite';
     status: TimerStatus;
     phase: TimerPhase;
     remainingMs: number;
     durationMs: number;
+    elapsedMs?: number;
+    runs?: [number, number][];
+    runStart?: number | null;
     cycle: number;
   };
   onToggleTimer: () => void;
   onResetTimer: () => void;
+  onFinishInfiniteTimer?: () => void;
   onSkipTimer: () => void;
   onSetPhase: (p: TimerPhase) => void;
   onOpenTasks: () => void;
@@ -90,6 +106,8 @@ interface StageProps {
   onOpenStudyTube?: () => void;
   pdfStudioOpen?: boolean;
   onOpenPdfStudio?: () => void;
+  peakusCliOpen?: boolean;
+  onOpenPeakusCli?: () => void;
   weatherSummary?: WeatherSummary | null;
   desktopWindows?: DesktopWindowsState;
   focusedToolWindow?: ToolWindowId | null;
@@ -97,7 +115,9 @@ interface StageProps {
   roomChatOpen?: boolean;
   onOpenRoomChat?: () => void;
   onRequestQuitHardcore?: () => void;
-  seasonLevel?: SeasonLevelSummary;
+  bounty?: number;
+  bountyTier?: BountyTierName;
+  bountyProgressRatio?: number;
   activeRoomSpace?: RoomSpace | null;
   onSelectSpace?: (space: RoomSpace | null) => Promise<void> | void;
   spaceMuted?: boolean;
@@ -120,6 +140,7 @@ export const Stage: React.FC<StageProps> = ({
   timerState,
   onToggleTimer,
   onResetTimer,
+  onFinishInfiniteTimer,
   onSkipTimer,
   onSetPhase,
   onOpenTasks,
@@ -157,6 +178,8 @@ export const Stage: React.FC<StageProps> = ({
   onOpenStudyTube,
   pdfStudioOpen = false,
   onOpenPdfStudio,
+  peakusCliOpen = false,
+  onOpenPeakusCli,
   weatherSummary = null,
   desktopWindows,
   focusedToolWindow = null,
@@ -164,7 +187,9 @@ export const Stage: React.FC<StageProps> = ({
   roomChatOpen = false,
   onOpenRoomChat,
   onRequestQuitHardcore,
-  seasonLevel,
+  bounty = 100000,
+  bountyTier = 'Rookie',
+  bountyProgressRatio = 0,
   activeRoomSpace = null,
   onSelectSpace,
   spaceMuted = true,
@@ -180,7 +205,6 @@ export const Stage: React.FC<StageProps> = ({
 }) => {
   const {
     stats: dopamineStats,
-    levelInfo,
     liveCombo,
     soundJuiceEnabled,
     keystrokesEnabled,
@@ -343,7 +367,16 @@ export const Stage: React.FC<StageProps> = ({
   }, [mobileMoreOpen, toolsMenuOpen]);
 
   const mode = settings.mode;
-  const pomo = settings.timer.mode === 'pomodoro';
+  const isInfiniteMode =
+    settings.timer.mode === 'infinite' || timerState.mode === 'infinite';
+  const pomo = settings.timer.mode === 'pomodoro' && !isInfiniteMode;
+  const effectiveNowMode = isEffectiveNowMode(
+    settings.clock.nowMode,
+    activeRoom?.nowMode
+  );
+  const isRoomSyncedFollower = Boolean(
+    activeRoom?.timerMode === 'synced' && !isHost
+  );
 
   // Format time parts
   const getTimeParts = (d: Date) => {
@@ -491,11 +524,21 @@ export const Stage: React.FC<StageProps> = ({
   };
 
   const tp = getTimeParts(now);
-  const timeRemainingStr = fmtClock(timerState.remainingMs);
-  const progressRatio =
-    timerState.durationMs > 0
-      ? Math.max(0, Math.min(1, 1 - timerState.remainingMs / timerState.durationMs))
-      : 0;
+  const infiniteElapsedMs = isInfiniteMode
+    ? computeInfiniteElapsedMs(timerState, now.getTime())
+    : 0;
+  const rawTimerStr = isInfiniteMode
+    ? formatCountUpClock(infiniteElapsedMs)
+    : fmtClock(timerState.remainingMs);
+  const timeRemainingStr = formatTimeDisplay(rawTimerStr, effectiveNowMode);
+  const homeClockMainStr = effectiveNowMode ? NOW_DISPLAY_TEXT : tp.main;
+  const progressRatio = isInfiniteMode
+    ? timerState.status !== 'idle' || infiniteElapsedMs > 0
+      ? 1
+      : 0
+    : timerState.durationMs > 0
+    ? Math.max(0, Math.min(1, 1 - timerState.remainingMs / timerState.durationMs))
+    : 0;
 
   // Render flip or standard digits
   const renderDigits = (timeStr: string, flip = false) => {
@@ -529,12 +572,16 @@ export const Stage: React.FC<StageProps> = ({
       ? t('resume', lang)
       : t('start', lang);
 
-  const hardcoreMode = !!settings.timer.hardcoreMode;
-  const pauseLocked = hardcoreMode && timerState.status === 'running';
+  const hardcoreMode = !!settings.timer.hardcoreMode && !isInfiniteMode;
+  const pauseLocked = (hardcoreMode && timerState.status === 'running') || isRoomSyncedFollower;
+  const actionLocked = isRoomSyncedFollower;
   const showSkipBtn =
-    timerState.status === 'running' ||
-    timerState.status === 'paused' ||
-    timerState.phase !== 'focus';
+    !isInfiniteMode &&
+    (timerState.status === 'running' ||
+      timerState.status === 'paused' ||
+      timerState.phase !== 'focus');
+  const showFinishInfiniteBtn =
+    isInfiniteMode && (timerState.status !== 'idle' || infiniteElapsedMs > 0);
 
   const todayMins = Math.round(todayFocusMs / 60000);
   const goalMins = Math.max(1, Math.round(todayGoalMs / 60000));
@@ -548,7 +595,7 @@ export const Stage: React.FC<StageProps> = ({
           desktopWindows.windows[id]?.isOpen &&
           (id !== 'roomChat' || !!currentRoomCode)
       )
-    : Boolean(notesOpen || calculatorOpen || todoOpen || weatherOpen || studyTubeOpen || pdfStudioOpen);
+    : Boolean(notesOpen || calculatorOpen || todoOpen || weatherOpen || studyTubeOpen || pdfStudioOpen || peakusCliOpen);
 
   const leftDockIndicators = getLeftDockIndicators({
     anySoundPlaying: (settings.sounds?.active?.length ?? 0) > 0,
@@ -815,11 +862,14 @@ export const Stage: React.FC<StageProps> = ({
             timerState={timerState}
             onToggleTimer={onToggleTimer}
             onResetTimer={onResetTimer}
+            onFinishInfiniteTimer={onFinishInfiniteTimer}
             onSkipTimer={onSkipTimer}
             onRequestQuitHardcore={onRequestQuitHardcore}
             lang={lang}
             settings={settings}
             zenMode={zenMode}
+            nowMode={effectiveNowMode}
+            isRoomSyncedFollower={isRoomSyncedFollower}
           />
         )}
         {mode === 'spaces' && (
@@ -830,6 +880,7 @@ export const Stage: React.FC<StageProps> = ({
             timerState={timerState}
             onToggleTimer={onToggleTimer}
             onResetTimer={onResetTimer}
+            onFinishInfiniteTimer={onFinishInfiniteTimer}
             onSkipTimer={onSkipTimer}
             onSetPhase={onSetPhase}
             onOpenTasks={onOpenTasks}
@@ -859,6 +910,7 @@ export const Stage: React.FC<StageProps> = ({
             onChangeSpaceVolume={onChangeSpaceVolume || (() => {})}
             onToast={onToast || (() => {})}
             isHost={isHost}
+            nowMode={effectiveNowMode}
             isFs={isFs}
             onToggleFs={toggleFullscreen}
             onSwitchMode={(newMode: ModeKey) => {
@@ -897,16 +949,17 @@ export const Stage: React.FC<StageProps> = ({
                 <div
                   className={`clock style-${settings.clock.style} ${
                     settings.clock.flip ? 'flip' : ''
-                  }`}
-                  aria-label={`Time ${tp.main}`}
+                  } ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                  data-testid="homeClockReadout"
+                  aria-label={`Time ${homeClockMainStr}`}
                 >
-                  {renderDigits(tp.main, settings.clock.flip)}
-                  {tp.secs && (
+                  {renderDigits(homeClockMainStr, settings.clock.flip)}
+                  {!effectiveNowMode && tp.secs && (
                     <span className="secs">
                       {renderDigits(tp.secs, settings.clock.flip)}
                     </span>
                   )}
-                  {tp.ampm && settings.clock.format === '12' && (
+                  {!effectiveNowMode && tp.ampm && settings.clock.format === '12' && (
                     <span className="ampm">{tp.ampm}</span>
                   )}
                 </div>
@@ -1089,11 +1142,12 @@ export const Stage: React.FC<StageProps> = ({
             })()}
 
             {/* Visual Timer Display */}
-            <div id="clockWrap">
+            <div id="clockWrap" data-testid="focusTimerReadoutWrap">
               {settings.timer.style === 'default' && (
                 <div
-                  className={`clock style-${settings.clock.style}`}
-                  aria-label={`Time remaining: ${timeRemainingStr}`}
+                  className={`clock style-${settings.clock.style} ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                  data-testid="focusTimerReadout"
+                  aria-label={isInfiniteMode ? `Elapsed: ${timeRemainingStr}` : `Time remaining: ${timeRemainingStr}`}
                 >
                   {renderDigits(timeRemainingStr, false)}
                 </div>
@@ -1101,8 +1155,9 @@ export const Stage: React.FC<StageProps> = ({
 
               {settings.timer.style === 'flip' && (
                 <div
-                  className={`clock style-${settings.clock.style} flip`}
-                  aria-label={`Time remaining: ${timeRemainingStr}`}
+                  className={`clock style-${settings.clock.style} flip ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                  data-testid="focusTimerReadout"
+                  aria-label={isInfiniteMode ? `Elapsed: ${timeRemainingStr}` : `Time remaining: ${timeRemainingStr}`}
                 >
                   {renderDigits(timeRemainingStr, true)}
                 </div>
@@ -1110,7 +1165,10 @@ export const Stage: React.FC<StageProps> = ({
 
               {settings.timer.style === 'bar' && (
                 <div className="timer-visual">
-                  <div className={`clock style-${settings.clock.style}`}>
+                  <div
+                    className={`clock style-${settings.clock.style} ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                    data-testid="focusTimerReadout"
+                  >
                     {timeRemainingStr}
                   </div>
                   <div className="tv-bar">
@@ -1135,7 +1193,10 @@ export const Stage: React.FC<StageProps> = ({
                       transform="rotate(-90 50 50)"
                     />
                   </svg>
-                  <div className={`clock style-${settings.clock.style} small`}>
+                  <div
+                    className={`clock style-${settings.clock.style} small ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                    data-testid="focusTimerReadout"
+                  >
                     {timeRemainingStr}
                   </div>
                 </div>
@@ -1149,7 +1210,10 @@ export const Stage: React.FC<StageProps> = ({
                       return <i key={i} className={on ? '' : 'off'} />;
                     })}
                   </div>
-                  <div className={`clock style-${settings.clock.style} small`}>
+                  <div
+                    className={`clock style-${settings.clock.style} small ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                    data-testid="focusTimerReadout"
+                  >
                     {timeRemainingStr}
                   </div>
                 </div>
@@ -1171,7 +1235,10 @@ export const Stage: React.FC<StageProps> = ({
                       transform="rotate(-90 50 50)"
                     />
                   </svg>
-                  <div className={`clock style-${settings.clock.style} small`}>
+                  <div
+                    className={`clock style-${settings.clock.style} small ${effectiveNowMode ? 'is-now' : ''}`.trim()}
+                    data-testid="focusTimerReadout"
+                  >
                     {timeRemainingStr}
                   </div>
                 </div>
@@ -1207,7 +1274,18 @@ export const Stage: React.FC<StageProps> = ({
               </div>
             )}
 
-            {/* Minimal Controls Row matching fwocus: [ Start / Pause ] + [ Reset ] (+ [ Skip ] when active) */}
+            {isRoomSyncedFollower && !zenMode && (
+              <div className="hardcore-bar">
+                <div className="hardcore-pill" data-testid="stageRoomSyncedLockBadge">
+                  <Icon name="lock" className="w-3 h-3" />
+                  <span>
+                    Host controls {isInfiniteMode ? 'Infinite' : 'synced'} room timer
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {/* Minimal Controls Row matching fwocus: [ Start / Pause ] + [ Finish (Infinite) ] + [ Reset ] (+ [ Skip ] when active) */}
             <div className="controls fadeable" id="controls">
               <motion.button
                 type="button"
@@ -1219,7 +1297,9 @@ export const Stage: React.FC<StageProps> = ({
                 whileTap={animDisabled || pauseLocked ? undefined : { scale: 0.93 }}
                 transition={{ type: 'spring', stiffness: 460, damping: 28 }}
                 title={
-                  pauseLocked
+                  isRoomSyncedFollower
+                    ? 'Host controls the synced room timer'
+                    : pauseLocked
                     ? `${t('hardcoreMode', lang)}: Pausing disabled`
                     : `${primaryCtaLabel} (Space)`
                 }
@@ -1231,15 +1311,41 @@ export const Stage: React.FC<StageProps> = ({
                 <span>{primaryCtaLabel}</span>
               </motion.button>
 
+              {showFinishInfiniteBtn && onFinishInfiniteTimer && (
+                <motion.button
+                  type="button"
+                  className={`ctl-pill finish ${actionLocked ? 'locked' : ''}`}
+                  id="btnFinishInfinite"
+                  data-testid="btnFinishInfinite"
+                  aria-label={t('finishSession', lang)}
+                  aria-disabled={actionLocked}
+                  whileHover={animDisabled || actionLocked ? undefined : { scale: 1.04, y: -1 }}
+                  whileTap={animDisabled || actionLocked ? undefined : { scale: 0.93 }}
+                  transition={{ type: 'spring', stiffness: 460, damping: 28 }}
+                  title={
+                    isRoomSyncedFollower
+                      ? 'Only the room host can finish the synced session'
+                      : 'Finish & log infinite focus session'
+                  }
+                  onClick={() => {
+                    triggerUiClick();
+                    onFinishInfiniteTimer();
+                  }}
+                >
+                  <span>{t('finishSession', lang)}</span>
+                </motion.button>
+              )}
+
               <motion.button
                 type="button"
-                className="ctl-icon"
+                className={`ctl-icon ${actionLocked ? 'locked' : ''}`}
                 id="btnReset"
                 aria-label={t('reset', lang)}
-                whileHover={animDisabled ? undefined : { scale: 1.07, rotate: -15 }}
-                whileTap={animDisabled ? undefined : { scale: 0.9, rotate: -45 }}
+                aria-disabled={actionLocked}
+                whileHover={animDisabled || actionLocked ? undefined : { scale: 1.07, rotate: -15 }}
+                whileTap={animDisabled || actionLocked ? undefined : { scale: 0.9, rotate: -45 }}
                 transition={{ type: 'spring', stiffness: 460, damping: 26 }}
-                title={`${t('reset', lang)} (R)`}
+                title={isRoomSyncedFollower ? 'Host controls the synced room timer' : `${t('reset', lang)} (R)`}
                 onClick={() => {
                   triggerUiClick();
                   onResetTimer();
@@ -1251,15 +1357,17 @@ export const Stage: React.FC<StageProps> = ({
               {showSkipBtn && (
                 <motion.button
                   type="button"
-                  className={`ctl-icon ${hardcoreMode ? 'locked' : ''}`}
+                  className={`ctl-icon ${hardcoreMode || actionLocked ? 'locked' : ''}`}
                   id="btnSkip"
                   aria-label={t('skip', lang)}
-                  aria-disabled={hardcoreMode}
-                  whileHover={animDisabled || hardcoreMode ? undefined : { scale: 1.07 }}
-                  whileTap={animDisabled || hardcoreMode ? undefined : { scale: 0.9 }}
+                  aria-disabled={hardcoreMode || actionLocked}
+                  whileHover={animDisabled || hardcoreMode || actionLocked ? undefined : { scale: 1.07 }}
+                  whileTap={animDisabled || hardcoreMode || actionLocked ? undefined : { scale: 0.9 }}
                   transition={{ type: 'spring', stiffness: 460, damping: 26 }}
                   title={
-                    hardcoreMode
+                    isRoomSyncedFollower
+                      ? 'Host controls the synced room timer'
+                      : hardcoreMode
                       ? `${t('hardcoreMode', lang)}: Skipping disabled`
                       : timerState.phase === 'focus'
                       ? pomo
@@ -1678,6 +1786,39 @@ export const Stage: React.FC<StageProps> = ({
                 <button
                   type="button"
                   role="menuitem"
+                  id="toolItemPeakusCli"
+                  data-testid="toolItemPeakusCli"
+                  className={`max-md:py-2 max-md:px-2.5 ${
+                    desktopWindows?.windows.peakusCli?.isOpen && !desktopWindows.windows.peakusCli?.isMinimized ? 'on' : ''
+                  }`}
+                  onClick={() => {
+                    setToolsMenuOpen(false);
+                    onOpenPeakusCli?.();
+                  }}
+                >
+                  <span className="tools-ic">
+                    <Icon name="terminal" />
+                  </span>
+                  <span className="tools-copy">
+                    <span className="tools-title-row">
+                      <span className="tools-title max-md:text-sm">{t('peakusCli', lang)}</span>
+                      {desktopWindows?.windows.peakusCli?.isOpen && (
+                        <span
+                          className={`tools-status-dot ${
+                            desktopWindows.windows.peakusCli?.isMinimized ? 'is-minimized' : 'is-active'
+                          }`}
+                          title={desktopWindows.windows.peakusCli?.isMinimized ? 'Minimized' : 'Open'}
+                        />
+                      )}
+                    </span>
+                    <span className="tools-sub max-md:text-xs truncate">{t('peakusCliDesc', lang)}</span>
+                  </span>
+                  <kbd className="tools-kbd hidden md:inline-flex">K</kbd>
+                </button>
+
+                <button
+                  type="button"
+                  role="menuitem"
                   id="toolItemZen"
                   className={`max-md:py-2 max-md:px-2.5 ${zenMode ? 'on' : ''}`}
                   onClick={() => {
@@ -1887,6 +2028,11 @@ export const Stage: React.FC<StageProps> = ({
                   <Icon name={isFs ? 'compress' : 'expand'} />
                   <span>{isFs ? t('exitFullscreen', lang) : t('fullscreen', lang)}</span>
                 </button>
+                <PWAInstallButton
+                  variant="menu"
+                  onToast={onToast}
+                  onActionTaken={() => setMobileMoreOpen(false)}
+                />
               </div>
             )}
           </motion.div>
@@ -1900,10 +2046,10 @@ export const Stage: React.FC<StageProps> = ({
       {!zenMode && mode !== 'spaces' && (
         <nav className="corner right fadeable" aria-label="Modes and settings">
           {settings.timer.showStreak && (() => {
-            const curSeasonLv = seasonLevel?.level ?? 1;
-            const curRatio = seasonLevel ? seasonLevel.progressRatio : levelInfo.progressRatio;
+            const curBounty = Math.max(100000, Math.round(bounty));
+            const curRatio = Math.min(1, Math.max(0, bountyProgressRatio));
             const ignited =
-              curSeasonLv > 1 ||
+              curBounty > 100000 ||
               dopamineStats.xp > 0 ||
               streakCount > 0 ||
               streakGoalMet ||
@@ -1913,7 +2059,7 @@ export const Stage: React.FC<StageProps> = ({
             const ringOffset = ringC * (1 - curRatio);
             const auraIntensity = Math.min(
               1,
-              0.25 + curSeasonLv / 190 + (streakGoalMet ? 0.35 : 0) + (liveCombo >= 2 ? 0.25 : 0)
+              0.25 + curRatio * 0.4 + (streakGoalMet ? 0.35 : 0) + (liveCombo >= 2 ? 0.25 : 0)
             );
             return (
               <button
@@ -1924,10 +2070,10 @@ export const Stage: React.FC<StageProps> = ({
                 id="streak"
                 data-testid="streakFlamePill"
                 data-xp={dopamineStats.xp}
-                data-season-level={curSeasonLv}
+                data-bounty={curBounty}
                 style={{ '--aura-intensity': auraIntensity } as React.CSSProperties}
                 onClick={onOpenStats || onOpenSettings}
-                aria-label={`${t('streak', lang)}: ${streakCount} · Season 1 Lv.${curSeasonLv}`}
+                aria-label={`${t('streak', lang)}: ${streakCount} · ${bountyTier} (${formatPosterBounty(curBounty)})`}
               >
                 <span className="streak-flame-ring-wrap" id="streakIc">
                   {ignited && <span className="streak-flame-aura" aria-hidden="true" />}
@@ -1974,12 +2120,9 @@ export const Stage: React.FC<StageProps> = ({
                   </span>
                 </span>
                 <span className="tip">
-                  Lv.{curSeasonLv}/190 ({seasonLevel?.tier.name || 'Spark'}) · {t('streak', lang)}: {streakCount}{' '}
+                  {bountyTier} · ฿ {formatCompactBountyNumber(curBounty)} · {t('streak', lang)}: {streakCount}{' '}
                   {streakCount === 1 ? t('streakDaySingle', lang) : t('streakDays', lang)}
                   {streakGoalMet ? ` · ${todayMins}m / ${goalMins}m ✓` : ''}
-                  {seasonLevel && seasonLevel.streakPenaltyLevels > 0
-                    ? ` · -${seasonLevel.streakPenaltyLevels} Lv penalty`
-                    : ''}
                 </span>
               </button>
             );
@@ -2085,6 +2228,8 @@ export const Stage: React.FC<StageProps> = ({
                 </span>
               </button>
             </DockMagItem>
+
+            <PWAInstallButton variant="dock" onToast={onToast} />
 
             <DockMagItem mouseX={rightDockMouseX} disabled={animDisabled}>
               <button

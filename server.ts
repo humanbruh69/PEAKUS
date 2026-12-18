@@ -1,9 +1,21 @@
 import express, { type Request, type Response } from 'express';
+import http from 'http';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type Content, type FunctionDeclaration, type Part, type Tool } from '@google/genai';
+import {
+  buildFocusedWebSearchQuery,
+  classifyGeminiCliError,
+  extractSearchableQuery,
+  getRandomThinkingVerb,
+  getServerCliCosplayInstruction,
+  getServerCliModelDisplayName,
+  isRelevantWebResult,
+  isSearchGroundingQuotaOrSupportError,
+  isTransientOverloadError,
+} from './src/lib/cliServerHelpers.ts';
 
 dotenv.config();
 
@@ -11,7 +23,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 const ai = process.env.GEMINI_API_KEY
   ? new GoogleGenAI({
@@ -304,7 +316,559 @@ Format your response cleanly with:
   });
 });
 
+// Peakus CLI AI Terminal — BYOK & Gemini 4 / 3.1 SSE Streaming Proxy
+type ServerCliModelId =
+  | 'gemini-4-hydrogen'
+  | 'gemini-3.1-flash-lite'
+  | 'gemini-4-neon'
+  | 'gemini-4-carbon';
+
+const CLI_ALLOWED_MODELS: Record<ServerCliModelId, ThinkingLevel[]> = {
+  'gemini-4-hydrogen': [ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH],
+  'gemini-3.1-flash-lite': [ThinkingLevel.MINIMAL, ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH],
+  'gemini-4-neon': [ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH, ThinkingLevel.XHIGH],
+  'gemini-4-carbon': [ThinkingLevel.LOW, ThinkingLevel.MEDIUM, ThinkingLevel.HIGH],
+};
+
+function sanitizeServerCliModel(raw: unknown): ServerCliModelId {
+  if (typeof raw === 'string' && raw in CLI_ALLOWED_MODELS) {
+    return raw as ServerCliModelId;
+  }
+  return 'gemini-4-hydrogen';
+}
+
+function sanitizeServerThinkLevel(model: ServerCliModelId, raw: unknown): ThinkingLevel {
+  const allowed = CLI_ALLOWED_MODELS[model];
+  const upper = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+  const match = allowed.find(lvl => lvl === upper);
+  if (match) return match;
+  if (upper === 'MINIMAL') return ThinkingLevel.LOW;
+  if (upper === 'XHIGH') return ThinkingLevel.HIGH;
+  return model === 'gemini-3.1-flash-lite'
+    ? ThinkingLevel.LOW
+    : model === 'gemini-4-hydrogen'
+    ? ThinkingLevel.MEDIUM
+    : ThinkingLevel.HIGH;
+}
+
+const PEAKUS_CLI_FUNCTION_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'get_peakus_state',
+    description: 'Read live tasks, todos, notes, timer, and stats.',
+    parameters: { type: Type.OBJECT, properties: {} },
+  },
+  {
+    name: 'add_focus_task',
+    description: 'Add a task to Focus Queue.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        estimateMinutes: { type: Type.INTEGER },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'create_todo_item',
+    description: 'Add a todo checklist item.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: { type: Type.STRING },
+        priority: { type: Type.STRING, description: 'low | medium | high' },
+        note: { type: Type.STRING },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'append_to_notes',
+    description: 'Append text to Quick Notes.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: { text: { type: Type.STRING } },
+      required: ['text'],
+    },
+  },
+  {
+    name: 'configure_pomodoro_timer',
+    description: 'Set timer durations or label.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        focusMinutes: { type: Type.INTEGER },
+        shortBreakMinutes: { type: Type.INTEGER },
+        longBreakMinutes: { type: Type.INTEGER },
+        label: { type: Type.STRING },
+      },
+    },
+  },
+];
+
+app.get('/api/cli/status', (_req: Request, res: Response) => {
+  res.json({
+    serverKeyConfigured: Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim()),
+  });
+});
+
+interface FallbackWebSnippet {
+  title: string;
+  url: string;
+  snippet: string;
+  source: string;
+}
+
+async function runOpenWebFallbackSearch(query: string): Promise<FallbackWebSnippet[]> {
+  const focused = buildFocusedWebSearchQuery(query);
+  if (!focused) return [];
+
+  const results: FallbackWebSnippet[] = [];
+  const seenUrls = new Set<string>();
+  const addResult = (item: FallbackWebSnippet) => {
+    if (!item.url || !item.url.startsWith('http') || seenUrls.has(item.url)) return;
+    if (!isRelevantWebResult(focused, item.title, item.snippet)) return;
+    seenUrls.add(item.url);
+    results.push(item);
+  };
+
+  const wikiTask = (async () => {
+    try {
+      const url = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
+        focused
+      )}&format=json&srlimit=4`;
+      const r = await fetch(url, {
+        signal: AbortSignal.timeout(3200),
+        headers: { 'User-Agent': 'PeakusCLI/1.0' },
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        query?: { search?: Array<{ title?: string; snippet?: string }> };
+      };
+      const items = data?.query?.search || [];
+      for (const item of items) {
+        if (!item?.title) continue;
+        const pageUrl = `https://en.wikipedia.org/wiki/${encodeURIComponent(item.title.replace(/ /g, '_'))}`;
+        const plainSnippet = String(item.snippet || '')
+          .replace(/<[^>]+>/g, '')
+          .replace(/&quot;/g, '"')
+          .replace(/&amp;/g, '&')
+          .replace(/&#039;/g, "'")
+          .trim();
+        addResult({
+          title: `${item.title} — Wikipedia`,
+          url: pageUrl,
+          snippet: plainSnippet,
+          source: 'Wikipedia',
+        });
+      }
+    } catch {
+      // ignore fallback search timeout
+    }
+  })();
+
+  const ddgTask = (async () => {
+    try {
+      const url = `https://api.duckduckgo.com/?q=${encodeURIComponent(focused)}&format=json&no_html=1&skip_disambig=1`;
+      const r = await fetch(url, {
+        signal: AbortSignal.timeout(3200),
+        headers: { 'User-Agent': 'PeakusCLI/1.0' },
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        Heading?: string;
+        AbstractText?: string;
+        AbstractURL?: string;
+        RelatedTopics?: Array<{ Text?: string; FirstURL?: string }>;
+      };
+      if (data?.AbstractText && data?.AbstractURL) {
+        addResult({
+          title: data.Heading || 'DuckDuckGo Summary',
+          url: data.AbstractURL,
+          snippet: data.AbstractText.slice(0, 420),
+          source: 'DuckDuckGo',
+        });
+      }
+      if (Array.isArray(data?.RelatedTopics)) {
+        for (const rt of data.RelatedTopics.slice(0, 3)) {
+          if (rt?.Text && rt?.FirstURL) {
+            addResult({
+              title: rt.Text.split(' - ')[0].slice(0, 90),
+              url: rt.FirstURL,
+              snippet: rt.Text.slice(0, 260),
+              source: 'DuckDuckGo',
+            });
+          }
+        }
+      }
+    } catch {
+      // ignore fallback search timeout
+    }
+  })();
+
+  const hnTask = (async () => {
+    try {
+      const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(focused)}&hitsPerPage=3`;
+      const r = await fetch(url, {
+        signal: AbortSignal.timeout(3200),
+        headers: { 'User-Agent': 'PeakusCLI/1.0' },
+      });
+      if (!r.ok) return;
+      const data = (await r.json()) as {
+        hits?: Array<{ title?: string; url?: string; objectID?: string; created_at?: string }>;
+      };
+      for (const hit of data?.hits || []) {
+        if (!hit?.title) continue;
+        const targetUrl =
+          typeof hit.url === 'string' && hit.url.startsWith('http')
+            ? hit.url
+            : hit.objectID
+            ? `https://news.ycombinator.com/item?id=${hit.objectID}`
+            : '';
+        if (!targetUrl) continue;
+        addResult({
+          title: hit.title,
+          url: targetUrl,
+          snippet: hit.created_at ? `Published ${hit.created_at.slice(0, 10)}` : 'Discussion link',
+          source: 'HackerNews',
+        });
+      }
+    } catch {
+      // ignore fallback search timeout
+    }
+  })();
+
+  await Promise.allSettled([wikiTask, ddgTask, hnTask]);
+  return results.slice(0, 6);
+}
+
+app.post('/api/cli/chat', async (req: Request, res: Response) => {
+  const byokHeader = req.header('x-gemini-api-key');
+  const byokKey = typeof byokHeader === 'string' ? byokHeader.trim() : '';
+  const serverKey = typeof process.env.GEMINI_API_KEY === 'string' ? process.env.GEMINI_API_KEY.trim() : '';
+  const usingByok = Boolean(byokKey);
+  const effectiveApiKey = byokKey || serverKey;
+
+  if (!effectiveApiKey) {
+    return res.status(400).json({
+      error: 'No Gemini API key configured. Open Settings → CLI Config or run /key to add your Gemini API key.',
+      code: 'MISSING_API_KEY',
+    });
+  }
+
+  const body = (req.body || {}) as {
+    model?: unknown;
+    thinkingLevel?: unknown;
+    systemInstruction?: unknown;
+    webSearch?: unknown;
+    messages?: Array<{
+      role?: string;
+      text?: string;
+      attachments?: Array<{
+        mimeType?: string;
+        base64Data?: string;
+        textContent?: string;
+        name?: string;
+      }>;
+      rawModelParts?: Part[];
+      toolResults?: Array<{
+        id?: string;
+        name: string;
+        response: Record<string, unknown>;
+      }>;
+    }>;
+  };
+
+  const model = sanitizeServerCliModel(body.model);
+  const thinkingLevel = sanitizeServerThinkLevel(model, body.thinkingLevel);
+  const systemInstruction =
+    typeof body.systemInstruction === 'string' ? body.systemInstruction.trim().slice(0, 32000) : '';
+  const webSearch = Boolean(body.webSearch);
+  const rawMessages = Array.isArray(body.messages) ? body.messages : [];
+
+  if (rawMessages.length === 0) {
+    return res.status(400).json({ error: 'Prompt cannot be empty.' });
+  }
+
+  const contents: Content[] = [];
+  for (const msg of rawMessages.slice(-24)) {
+    if (!msg || typeof msg !== 'object') continue;
+    const role = msg.role === 'model' || msg.role === 'assistant' ? 'model' : 'user';
+    const parts: Part[] = [];
+
+    if (role === 'model' && Array.isArray(msg.rawModelParts) && msg.rawModelParts.length > 0) {
+      contents.push({ role: 'model', parts: msg.rawModelParts });
+      continue;
+    }
+
+    if (Array.isArray(msg.toolResults) && msg.toolResults.length > 0) {
+      for (const tr of msg.toolResults) {
+        if (!tr?.name) continue;
+        parts.push({
+          functionResponse: {
+            id: tr.id,
+            name: tr.name,
+            response: tr.response || { ok: true },
+          },
+        });
+      }
+      if (parts.length > 0) {
+        contents.push({ role: 'user', parts });
+      }
+      continue;
+    }
+
+    if (Array.isArray(msg.attachments)) {
+      for (const att of msg.attachments.slice(0, 6)) {
+        if (!att || typeof att !== 'object') continue;
+        if (typeof att.base64Data === 'string' && att.base64Data && typeof att.mimeType === 'string') {
+          parts.push({
+            inlineData: {
+              mimeType: att.mimeType,
+              data: att.base64Data,
+            },
+          });
+        } else if (typeof att.textContent === 'string' && att.textContent) {
+          parts.push({
+            text: `[Attached file: ${att.name || 'file'}]\n\`\`\`\n${att.textContent.slice(0, 40000)}\n\`\`\``,
+          });
+        }
+      }
+    }
+
+    if (typeof msg.text === 'string' && msg.text.trim()) {
+      parts.push({ text: msg.text.slice(0, 32000) });
+    }
+
+    if (parts.length > 0) {
+      contents.push({ role, parts });
+    }
+  }
+
+  if (contents.length === 0) {
+    return res.status(400).json({ error: 'No valid message content supplied.' });
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let closed = false;
+  const abortController = new AbortController();
+  res.on('close', () => {
+    closed = true;
+    abortController.abort();
+  });
+
+  const emitEvent = (payload: Record<string, unknown>) => {
+    if (closed || res.writableEnded) return;
+    res.write(`data: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    const client = new GoogleGenAI({
+      apiKey: effectiveApiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+
+    const cosplayInstruction = getServerCliCosplayInstruction(model);
+    const invokeStream = async (opts: {
+      enableGoogleSearch: boolean;
+      extraSystemContext?: string;
+    }) => {
+      const tools: Tool[] = [{ functionDeclarations: PEAKUS_CLI_FUNCTION_DECLARATIONS }];
+      if (opts.enableGoogleSearch) {
+        tools.push({ googleSearch: {} });
+      }
+      const mergedSystem = [
+        systemInstruction,
+        systemInstruction.includes('Identity Override:') ? '' : cosplayInstruction,
+        opts.extraSystemContext,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+      return client.models.generateContentStream({
+        model,
+        contents,
+        config: {
+          ...(mergedSystem ? { systemInstruction: mergedSystem } : {}),
+          thinkingConfig: {
+            thinkingLevel,
+            includeThoughts: true,
+          },
+          tools,
+          ...(opts.enableGoogleSearch
+            ? { toolConfig: { includeServerSideToolInvocations: true } }
+            : {}),
+          abortSignal: abortController.signal,
+        },
+      });
+    };
+
+    const runStreamWithRetry = async (opts: {
+      enableGoogleSearch: boolean;
+      extraSystemContext?: string;
+    }) => {
+      const modelDisplayName = getServerCliModelDisplayName(model);
+      try {
+        return await invokeStream(opts);
+      } catch (firstErr) {
+        if (!closed && isTransientOverloadError(firstErr)) {
+          emitEvent({ type: 'status', phase: 'retrying', label: `${modelDisplayName} busy — retrying...` });
+          await new Promise(resolve => setTimeout(resolve, 650));
+          return await invokeStream(opts);
+        }
+        throw firstErr;
+      }
+    };
+
+    const activeModelDisplayName = getServerCliModelDisplayName(model);
+    const thinkingVerb = getRandomThinkingVerb();
+    emitEvent({
+      type: 'status',
+      phase: webSearch ? 'searching' : 'thinking',
+      label: webSearch ? `Searching web with ${activeModelDisplayName}...` : `${thinkingVerb}...`,
+    });
+
+    let stream: Awaited<ReturnType<typeof invokeStream>>;
+    let fallbackSources: Array<{ title: string; url: string }> = [];
+
+    if (webSearch) {
+      try {
+        stream = await runStreamWithRetry({ enableGoogleSearch: true });
+      } catch (searchErr) {
+        if (closed || !isSearchGroundingQuotaOrSupportError(searchErr)) {
+          throw searchErr;
+        }
+        // Native Google Search grounding is restricted on this key/tier -> seamlessly fall back to open web search + ungrounded generation!
+        emitEvent({
+          type: 'status',
+          phase: 'searching',
+          label: 'Google Search grounding quota restricted — running live open web lookup...',
+        });
+        const searchQuery = extractSearchableQuery(rawMessages);
+        const snippets = searchQuery ? await runOpenWebFallbackSearch(searchQuery) : [];
+        fallbackSources = snippets.map(s => ({ title: s.title, url: s.url }));
+        const webContext =
+          snippets.length > 0
+            ? `[Live Web Search Context (${new Date().toISOString().slice(0, 10)}) for "${searchQuery}"]\n` +
+              snippets
+                .map((s, idx) => `[${idx + 1}] ${s.title} (${s.url})\n${s.snippet}`)
+                .join('\n\n') +
+              '\n\nUse the live snippets above when helpful and cite URLs cleanly if referencing them.'
+            : '';
+
+        stream = await runStreamWithRetry({
+          enableGoogleSearch: false,
+          extraSystemContext: webContext || undefined,
+        });
+      }
+    } else {
+      stream = await runStreamWithRetry({ enableGoogleSearch: false });
+    }
+
+    const collectedModelParts: Part[] = [];
+    const seenGroundingUrls = new Set<string>();
+    const groundingSources: Array<{ title: string; url: string }> = [];
+    for (const fsSrc of fallbackSources) {
+      if (!seenGroundingUrls.has(fsSrc.url)) {
+        seenGroundingUrls.add(fsSrc.url);
+        groundingSources.push(fsSrc);
+      }
+    }
+    let latestUsage: Record<string, number> | null = null;
+
+    for await (const chunk of stream) {
+      if (closed) break;
+
+      const candidateParts = chunk?.candidates?.[0]?.content?.parts;
+      if (Array.isArray(candidateParts)) {
+        for (const part of candidateParts) {
+          collectedModelParts.push(part);
+          if ((part as { thought?: boolean }).thought && typeof part.text === 'string' && part.text) {
+            emitEvent({ type: 'thought', text: part.text });
+          } else if (typeof part.text === 'string' && part.text) {
+            emitEvent({ type: 'text', text: part.text });
+          }
+          if (part.functionCall && part.functionCall.name) {
+            emitEvent({
+              type: 'functionCall',
+              call: {
+                id: part.functionCall.id || `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                name: part.functionCall.name,
+                args: (part.functionCall.args as Record<string, unknown>) || {},
+              },
+            });
+          }
+        }
+      } else if (typeof chunk?.text === 'string' && chunk.text) {
+        emitEvent({ type: 'text', text: chunk.text });
+      }
+
+      const chunksMeta = chunk?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+      if (Array.isArray(chunksMeta)) {
+        for (const gc of chunksMeta) {
+          const url = gc?.web?.uri;
+          if (typeof url === 'string' && url.startsWith('http') && !seenGroundingUrls.has(url)) {
+            seenGroundingUrls.add(url);
+            groundingSources.push({
+              title: typeof gc.web?.title === 'string' && gc.web.title ? gc.web.title : url,
+              url,
+            });
+          }
+        }
+      }
+
+      if (chunk?.usageMetadata) {
+        latestUsage = {
+          promptTokens: Number(chunk.usageMetadata.promptTokenCount || 0),
+          candidatesTokens: Number(chunk.usageMetadata.candidatesTokenCount || 0),
+          totalTokens: Number(chunk.usageMetadata.totalTokenCount || 0),
+          thoughtsTokens: Number(chunk.usageMetadata.thoughtsTokenCount || 0),
+        };
+      }
+    }
+
+    if (!closed) {
+      if (groundingSources.length > 0) {
+        emitEvent({ type: 'grounding', sources: groundingSources });
+      }
+      if (latestUsage) {
+        emitEvent({ type: 'usage', usage: latestUsage });
+      }
+      emitEvent({
+        type: 'done',
+        modelParts: collectedModelParts,
+      });
+      res.end();
+    }
+  } catch (err: unknown) {
+    if (closed) return;
+    const classified = classifyGeminiCliError(err, {
+      model,
+      usingByok,
+      webSearch,
+    });
+    emitEvent({
+      type: 'error',
+      error: classified.friendly,
+      code: classified.code,
+      ...(classified.errorCta ? { errorCta: classified.errorCta } : {}),
+    });
+    if (!res.writableEnded) res.end();
+  }
+});
+
 async function startServer() {
+  const port = Number(process.env.PORT) || 3000;
+  const httpServer = http.createServer(app);
+
   const distPath = path.resolve(__dirname, 'dist');
   const hasDist = fs.existsSync(path.resolve(distPath, 'index.html'));
 
@@ -317,20 +881,8 @@ async function startServer() {
       process.argv.includes('--dev'));
 
   const isProd = isExplicitProd || (!isExplicitDev && hasDist);
-  const port = Number(process.env.PORT) || 3000;
 
-  if (!isProd) {
-    const { createServer } = await import('vite');
-    const vite = await createServer({
-      server: {
-        middlewareMode: true,
-        host: '0.0.0.0',
-        port,
-      },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
+  if (isProd) {
     if (hasDist) {
       app.use(express.static(distPath));
       app.get('*', (_req: Request, res: Response) => {
@@ -344,9 +896,38 @@ async function startServer() {
     }
   }
 
-  const server = app.listen(port, '0.0.0.0', () => {
+  // Bind to port immediately so Cloud Run health check (/healthz and port listening) succeeds instantly
+  const server = httpServer.listen(port, '0.0.0.0', () => {
     console.log(`Peakus Server listening on http://0.0.0.0:${port} [mode: ${isProd ? 'production' : 'development'}]`);
   });
+
+  if (!isProd) {
+    const { createServer } = await import('vite');
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
+    const vite = await createServer({
+      server: {
+        middlewareMode: true,
+        host: '0.0.0.0',
+        port,
+        hmr: hmrDisabled ? false : { server: httpServer },
+      },
+      appType: 'spa',
+    });
+    if (hmrDisabled) {
+      app.get('/@vite/client', (_req: Request, res: Response) => {
+        res.type('application/javascript').send(
+          [
+            'export const createHotContext = () => ({ accept(){}, dispose(){}, prune(){}, invalidate(){}, decline(){}, on(){}, off(){}, send(){} });',
+            'export const updateStyle = (id, css) => { let el = document.querySelector(`style[data-vite-dev-id="${id}"]`); if (!el) { el = document.createElement("style"); el.setAttribute("data-vite-dev-id", id); document.head.appendChild(el); } el.textContent = css; };',
+            'export const removeStyle = (id) => { document.querySelector(`style[data-vite-dev-id="${id}"]`)?.remove(); };',
+            'export const injectQuery = (u) => u;',
+            'export class ErrorOverlay {}',
+          ].join('\n')
+        );
+      });
+    }
+    app.use(vite.middlewares);
+  }
 
   const shutdown = (signal: string) => {
     console.log(`Received ${signal}, closing server...`);

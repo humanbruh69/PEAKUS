@@ -608,6 +608,37 @@ export function takeBreakFromFlow(
   };
 }
 
+export type FlowPromptVariant = 'break' | 'finish';
+
+/**
+ * Determine whether the post-focus Flow prompt should ask to take a break (Pomodoro)
+ * or finish the session (Countdown).
+ */
+export function getFlowPromptVariant(timerMode: 'pomodoro' | 'countdown' | 'infinite'): FlowPromptVariant {
+  return timerMode === 'countdown' ? 'finish' : 'break';
+}
+
+/**
+ * Flow Mode in Countdown mode: Transition from Flow prompt ("Finish" or countdown reaching 0s)
+ * Completes the countdown cleanly back to an idle FOCUS state ready for a fresh countdown.
+ */
+export function finishCountdownFromFlow(
+  state: PomodoroState,
+  countdownMinutes: number
+): PomodoroState {
+  const nextDur = Math.max(1, countdownMinutes || 50) * 60 * 1000;
+  return {
+    phase: 'FOCUS',
+    status: 'idle',
+    cycleTally: state.cycleTally + 1,
+    durationMs: nextDur,
+    remainingMs: nextDur,
+    targetEndTime: null,
+    startedAt: null,
+    sessionStartedAt: null,
+  };
+}
+
 /**
  * Formats an accurate toast message when resetting the whole session,
  * preserving visibility of how many cycles were completed before resetting back to 0.

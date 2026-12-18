@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as pdfjsLib from 'pdfjs-dist';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { Icon } from './Icons';
+import { getRandomThinkingVerb } from '../lib/cliThinkingVerbs';
 import {
   PDF_ANNOTATION_COLORS,
   PDF_DEFAULT_ZOOM,
@@ -126,6 +127,16 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
   const dragStartPointRef = useRef<NormalizedPoint | null>(null);
   const currentDrawPointsRef = useRef<NormalizedPoint[]>([]);
   const [tempHighlightRect, setTempHighlightRect] = useState<NormalizedRect | null>(null);
+
+  // Dedicated mouse-pan & pinch-zoom refs (never shared with drawing state)
+  const panStateRef = useRef<{
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
+  const zoomRef = useRef<number>(zoom);
+  zoomRef.current = zoom;
 
   // Inline text-box creation
   const [inlineTextInput, setInlineTextInput] = useState<{
@@ -706,6 +717,84 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
     },
     [currentPage, nightReader, saveCurrentProgress]
   );
+
+  // Smooth non-passive 2-finger pinch-to-zoom centered at pinch midpoint (leaves 1-finger touch scroll 100% native)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !open) return;
+
+    let pinchActive = false;
+    let initialDist = 0;
+    let initialZoom = PDF_DEFAULT_ZOOM;
+    let anchorContentX = 0;
+    let anchorContentY = 0;
+    let anchorViewportX = 0;
+    let anchorViewportY = 0;
+    let pinchRaf: number | null = null;
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        pinchActive = true;
+        const t0 = e.touches[0];
+        const t1 = e.touches[1];
+        initialDist = Math.max(1, Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY));
+        initialZoom = zoomRef.current;
+
+        const rect = el.getBoundingClientRect();
+        const midX = (t0.clientX + t1.clientX) / 2;
+        const midY = (t0.clientY + t1.clientY) / 2;
+        anchorViewportX = midX - rect.left;
+        anchorViewportY = midY - rect.top;
+        anchorContentX = el.scrollLeft + anchorViewportX;
+        anchorContentY = el.scrollTop + anchorViewportY;
+      } else {
+        pinchActive = false;
+      }
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      if (!pinchActive || e.touches.length !== 2) return;
+      e.preventDefault();
+      const t0 = e.touches[0];
+      const t1 = e.touches[1];
+      const currentDist = Math.hypot(t0.clientX - t1.clientX, t0.clientY - t1.clientY);
+      const ratio = currentDist / initialDist;
+      const nextZoom = clampPdfZoom(initialZoom * ratio);
+
+      if (Math.abs(nextZoom - zoomRef.current) >= 0.025) {
+        const scaleChange = nextZoom / zoomRef.current;
+        setZoom(nextZoom);
+        if (pinchRaf !== null) cancelAnimationFrame(pinchRaf);
+        pinchRaf = requestAnimationFrame(() => {
+          pinchRaf = null;
+          el.scrollLeft = Math.max(0, anchorContentX * scaleChange - anchorViewportX);
+          el.scrollTop = Math.max(0, anchorContentY * scaleChange - anchorViewportY);
+          anchorContentX *= scaleChange;
+          anchorContentY *= scaleChange;
+        });
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      if (pinchActive && e.touches.length < 2) {
+        pinchActive = false;
+        saveCurrentProgress(currentPage, zoomRef.current, nightReader);
+      }
+    };
+
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: false });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+
+    return () => {
+      if (pinchRaf !== null) cancelAnimationFrame(pinchRaf);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+  }, [open, currentPage, nightReader, saveCurrentProgress]);
 
   const handleFitWidth = useCallback(() => {
     const container = containerRef.current;
@@ -1424,9 +1513,9 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
           </div>
         </div>
 
-        {/* Row 2: Scrollable Annotation Tools, Colors & Zoom Strip (ergonomic on phones & tablets) */}
-        <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar pb-0.5">
-          <div className="flex items-center gap-1.5 shrink-0">
+        {/* Row 2: Annotation Tools, Page Stepper & Zoom Strip (wraps cleanly on narrow phones so Prev/Next & Zoom are never hidden) */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5 pb-0.5">
+          <div className="flex items-center gap-1.5 shrink-0 max-w-full overflow-x-auto no-scrollbar">
             <div
               className="flex items-center gap-0.5 p-0.5 rounded-lg bg-white/[0.06] border border-white/10"
               role="toolbar"
@@ -1439,7 +1528,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                 aria-pressed={activeTool === 'select'}
                 onClick={() => setActiveTool('select')}
                 data-testid="pdfToolSelect"
-                className={`min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
+                className={`min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
                   activeTool === 'select'
                     ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-sm'
                     : 'text-white/65 hover:text-white hover:bg-white/10'
@@ -1455,7 +1544,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                 aria-pressed={activeTool === 'highlight'}
                 onClick={() => setActiveTool('highlight')}
                 data-testid="pdfToolHighlight"
-                className={`min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
+                className={`min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
                   activeTool === 'highlight'
                     ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-sm'
                     : 'text-white/65 hover:text-white hover:bg-white/10'
@@ -1471,7 +1560,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                 aria-pressed={activeTool === 'text'}
                 onClick={() => setActiveTool('text')}
                 data-testid="pdfToolText"
-                className={`min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
+                className={`min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
                   activeTool === 'text'
                     ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-sm'
                     : 'text-white/65 hover:text-white hover:bg-white/10'
@@ -1487,7 +1576,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                 aria-pressed={activeTool === 'draw'}
                 onClick={() => setActiveTool('draw')}
                 data-testid="pdfToolDraw"
-                className={`min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
+                className={`min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
                   activeTool === 'draw'
                     ? 'bg-[var(--accent)] text-[var(--accent-contrast)] shadow-sm'
                     : 'text-white/65 hover:text-white hover:bg-white/10'
@@ -1503,7 +1592,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                 aria-pressed={activeTool === 'eraser'}
                 onClick={() => setActiveTool('eraser')}
                 data-testid="pdfToolEraser"
-                className={`min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
+                className={`min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-xs transition-colors ${
                   activeTool === 'eraser'
                     ? 'bg-rose-500 text-white shadow-sm'
                     : 'text-white/65 hover:text-white hover:bg-white/10'
@@ -1522,7 +1611,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
                     aria-label={c.label}
                     onClick={() => setActiveColor(c.hex)}
                     style={{ backgroundColor: c.hex }}
-                    className={`w-5 h-5 sm:w-4 sm:h-4 rounded-full transition-transform shrink-0 ${
+                    className={`w-4 h-4 rounded-full transition-transform shrink-0 ${
                       activeColor === c.hex
                         ? 'scale-115 ring-2 ring-white shadow-sm'
                         : 'opacity-75 hover:opacity-100 hover:scale-110'
@@ -1539,61 +1628,96 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
               title="Undo last annotation (Ctrl+Z)"
               aria-label="Undo annotation"
               data-testid="pdfUndoBtn"
-              className="min-w-[34px] min-h-[34px] sm:min-w-[28px] sm:min-h-[28px] rounded-lg bg-white/[0.06] border border-white/10 flex items-center justify-center text-white/75 hover:text-white hover:bg-white/12 disabled:opacity-30 disabled:pointer-events-none"
+              className="min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-lg bg-white/[0.06] border border-white/10 flex items-center justify-center text-white/75 hover:text-white hover:bg-white/12 disabled:opacity-30 disabled:pointer-events-none"
             >
               <Icon name="undo" className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {/* Zoom + Fit Width */}
-          <div className="flex items-center gap-1 rounded-lg bg-white/[0.06] border border-white/10 p-0.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => handleZoomChange(zoom - 0.15)}
-              disabled={zoom <= PDF_MIN_ZOOM || !activeDocId}
-              title="Zoom Out"
-              aria-label="Zoom out"
-              data-testid="pdfZoomOutBtn"
-              className="min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Icon name="zoomOut" className="w-3.5 h-3.5" />
-            </button>
+          {/* Right Cluster: Always-accessible Page Stepper + Zoom & Fit Width */}
+          <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+            {activeDocId && (
+              <div
+                className="flex items-center gap-0.5 rounded-lg bg-white/[0.06] border border-white/10 p-0.5 shrink-0"
+                aria-label="Quick page navigation"
+              >
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(currentPage - 1)}
+                  disabled={currentPage <= 1}
+                  title="Previous Page (←)"
+                  aria-label="Previous page (top)"
+                  data-testid="pdfTopPrevPageBtn"
+                  className="min-w-[30px] min-h-[30px] sm:min-w-[26px] sm:min-h-[26px] rounded-md flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
+                >
+                  <Icon name="arrowLeft" className="w-3.5 h-3.5" />
+                </button>
+                <span className="px-1.5 text-[11px] font-mono tabular-nums text-white/85 whitespace-nowrap">
+                  {currentPage}/{numPages}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handlePageChange(currentPage + 1)}
+                  disabled={currentPage >= numPages}
+                  title="Next Page (→)"
+                  aria-label="Next page (top)"
+                  data-testid="pdfTopNextPageBtn"
+                  className="min-w-[30px] min-h-[30px] sm:min-w-[26px] sm:min-h-[26px] rounded-md flex items-center justify-center text-white/80 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
+                >
+                  <Icon name="arrowLeft" className="w-3.5 h-3.5 rotate-180" />
+                </button>
+              </div>
+            )}
 
-            <button
-              type="button"
-              onClick={() => handleZoomChange(PDF_DEFAULT_ZOOM)}
-              disabled={!activeDocId}
-              title="Reset Zoom to 100%"
-              data-testid="pdfZoomResetBtn"
-              className="px-1.5 min-h-[32px] sm:min-h-[28px] text-[11px] font-mono tabular-nums font-medium text-white/85 hover:text-white disabled:opacity-40"
-            >
-              {Math.round(zoom * 100)}%
-            </button>
+            <div className="flex items-center gap-0.5 rounded-lg bg-white/[0.06] border border-white/10 p-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => handleZoomChange(zoom - 0.15)}
+                disabled={zoom <= PDF_MIN_ZOOM || !activeDocId}
+                title="Zoom Out"
+                aria-label="Zoom out"
+                data-testid="pdfZoomOutBtn"
+                className="min-w-[30px] min-h-[30px] sm:min-w-[26px] sm:min-h-[26px] rounded-md flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Icon name="zoomOut" className="w-3.5 h-3.5" />
+              </button>
 
-            <button
-              type="button"
-              onClick={() => handleZoomChange(zoom + 0.15)}
-              disabled={zoom >= PDF_MAX_ZOOM || !activeDocId}
-              title="Zoom In"
-              aria-label="Zoom in"
-              data-testid="pdfZoomInBtn"
-              className="min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] rounded-md flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Icon name="zoomIn" className="w-3.5 h-3.5" />
-            </button>
+              <button
+                type="button"
+                onClick={() => handleZoomChange(PDF_DEFAULT_ZOOM)}
+                disabled={!activeDocId}
+                title="Reset Zoom to 100%"
+                data-testid="pdfZoomResetBtn"
+                className="px-1.5 min-h-[30px] sm:min-h-[26px] text-[11px] font-mono tabular-nums font-medium text-white/85 hover:text-white disabled:opacity-40"
+              >
+                {Math.round(zoom * 100)}%
+              </button>
 
-            <button
-              type="button"
-              onClick={handleFitWidth}
-              disabled={!activeDocId}
-              title="Fit page width"
-              aria-label="Fit width"
-              data-testid="pdfFitWidthBtn"
-              className="min-w-[32px] min-h-[32px] sm:min-w-[28px] sm:min-h-[28px] px-1.5 rounded-md flex items-center justify-center gap-1 text-[11px] text-white/75 hover:text-white hover:bg-white/10 border-l border-white/10 disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Icon name="fitWidth" className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Fit</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => handleZoomChange(zoom + 0.15)}
+                disabled={zoom >= PDF_MAX_ZOOM || !activeDocId}
+                title="Zoom In"
+                aria-label="Zoom in"
+                data-testid="pdfZoomInBtn"
+                className="min-w-[30px] min-h-[30px] sm:min-w-[26px] sm:min-h-[26px] rounded-md flex items-center justify-center text-white/75 hover:text-white disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Icon name="zoomIn" className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleFitWidth}
+                disabled={!activeDocId}
+                title="Fit page width"
+                aria-label="Fit width"
+                data-testid="pdfFitWidthBtn"
+                className="min-w-[30px] min-h-[30px] sm:min-w-[26px] sm:min-h-[26px] px-1.5 rounded-md flex items-center justify-center gap-1 text-[11px] text-white/75 hover:text-white hover:bg-white/10 border-l border-white/10 disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Icon name="fitWidth" className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">Fit</span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1656,10 +1780,46 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
 
       {/* Body Workspace below Top Toolbar (keeps toolbar interactive while Study Bot is open) */}
       <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
-      {/* Main Reading Canvas Viewport */}
+      {/* Main Reading Canvas Viewport with Native 2D Touch Scrubbing, Mouse Margin Pan & Pinch-Zoom */}
       <div
         ref={containerRef}
-        className="relative flex-1 min-h-0 overflow-auto flex items-start justify-center p-2.5 sm:p-4 bg-[#080911]/90 custom-scrollbar"
+        onPointerDown={e => {
+          if (e.pointerType !== 'mouse' || e.button !== 0) return;
+          const el = containerRef.current;
+          if (!el) return;
+          if (e.target !== el) return;
+          panStateRef.current = {
+            startX: e.clientX,
+            startY: e.clientY,
+            scrollLeft: el.scrollLeft,
+            scrollTop: el.scrollTop,
+          };
+          try {
+            el.setPointerCapture(e.pointerId);
+          } catch {}
+        }}
+        onPointerMove={e => {
+          const pan = panStateRef.current;
+          const el = containerRef.current;
+          if (!pan || !el) return;
+          el.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
+          el.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+        }}
+        onPointerUp={e => {
+          if (!panStateRef.current) return;
+          panStateRef.current = null;
+          try {
+            containerRef.current?.releasePointerCapture(e.pointerId);
+          } catch {}
+        }}
+        onPointerCancel={e => {
+          if (!panStateRef.current) return;
+          panStateRef.current = null;
+          try {
+            containerRef.current?.releasePointerCapture(e.pointerId);
+          } catch {}
+        }}
+        className="relative flex-1 min-h-0 overflow-auto flex items-start p-2.5 sm:p-4 bg-[#080911]/90 custom-scrollbar touch-pan-x touch-pan-y overscroll-contain"
         data-testid="pdfViewerScrollArea"
       >
         {(loadingDoc || renderingPage) && (
@@ -1670,7 +1830,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
         )}
 
         {!activeDocId || docsList.length === 0 ? (
-          <div className="flex flex-col items-center justify-center text-center max-w-md p-6 sm:p-8 my-auto rounded-2xl bg-white/[0.03] border border-white/10 shadow-xl">
+          <div className="flex flex-col items-center justify-center text-center max-w-md p-6 sm:p-8 m-auto rounded-2xl bg-white/[0.03] border border-white/10 shadow-xl">
             <span className="w-12 h-12 rounded-2xl bg-white/[0.06] border border-white/10 flex items-center justify-center mb-3 text-white/75">
               <Icon name="fileText" className="w-6 h-6" />
             </span>
@@ -1712,7 +1872,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
           <div
             ref={pageWrapperRef}
             onClick={handleSelectModeTap}
-            className={`relative rounded-md shadow-2xl border border-black/30 ${
+            className={`relative mx-auto shrink-0 rounded-md shadow-2xl border border-black/30 ${
               nightReader ? 'bg-[#121420]' : 'bg-white'
             }`}
           >
@@ -1975,7 +2135,7 @@ export const PdfStudioPopover: React.FC<PdfStudioPopoverProps> = ({
             {studyBot.loading ? (
               <div className="flex items-center gap-2 text-white/60 py-4 justify-center">
                 <span className="w-4 h-4 border-2 border-white/20 border-t-[var(--accent)] rounded-full animate-spin" />
-                <span>Thinking…</span>
+                <span>{getRandomThinkingVerb()}…</span>
               </div>
             ) : studyBot.answer ? (
               <div className="space-y-1.5">

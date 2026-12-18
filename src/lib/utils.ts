@@ -40,7 +40,7 @@ export const U = {
   },
   fmtDur(ms: number, opts: { short?: boolean } = {}) {
     const totalMin = Math.round(ms / 60000);
-    if (ms > 0 && totalMin === 0) return opts.short ? '<1m' : 'menos de 1 min';
+    if (ms > 0 && totalMin === 0) return opts.short ? '<1m' : '< 1 min';
     const h = Math.floor(totalMin / 60), m = totalMin % 60;
     if (h === 0) return m + 'm';
     return m ? `${h}h ${m}m` : `${h}h`;

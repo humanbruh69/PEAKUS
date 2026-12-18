@@ -1,20 +1,45 @@
+/**
+ * UserProfileModal.tsx
+ *
+ * Renders a user's Focus Pirate Profile + One Piece WantedPoster + next-tier progression bar,
+ * replacing the legacy Share Card feature while keeping profile editing, avatar upload,
+ * bio, and core telemetry tiles intact.
+ */
+
 import React, { useEffect, useState } from 'react';
 import { Icon } from './Icons';
-import { LevelBadge } from './LevelBadge';
-import { getLevelTier } from '../lib/levelEngine';
+import { BountyTierBadge } from './BountyTierBadge';
+import type { BountyTierName } from '../lib/bountyConfig';
 import {
   AVATAR_EMBLEMS,
   MAX_BIO_LENGTH,
-  formatFlexCardText,
   getTierVisualStyle,
   sanitizeAvatarEmoji,
   sanitizeAvatarPhotoUrl,
   sanitizeBio,
   type PublicProfile,
 } from '../lib/profileEngine';
+import {
+  clampBountyValue,
+  computeSeedBounty,
+  formatCompactBountyNumber,
+  formatPosterBounty,
+  getBountyTier,
+  getIsoWeekKey,
+  getNextBountyTierProgress,
+} from '../lib/bountyEngine';
 import { processAvatarFileToDataUrl } from '../lib/avatarImage';
+import { WantedPoster } from './WantedPoster';
 
-interface FlexCardProps {
+function bountyTierToRingKey(tier: BountyTierName): 'spark' | 'ember' | 'warlord' | 'mythic' | 'legend' {
+  if (tier === 'Pirate King') return 'legend';
+  if (tier === 'Yonko') return 'mythic';
+  if (tier === 'Warlord') return 'warlord';
+  if (tier === 'Supernova') return 'ember';
+  return 'spark';
+}
+
+interface BountyProfileCardProps {
   profile: PublicProfile;
   isSelf?: boolean;
   editable?: boolean;
@@ -22,6 +47,8 @@ interface FlexCardProps {
   roomStatusLabel?: string;
   currentTask?: string;
   saving?: boolean;
+  bountyAnimKey?: number;
+  previousBounty?: number;
   onSaveProfile?: (patch: {
     displayName: string;
     bio: string;
@@ -32,7 +59,7 @@ interface FlexCardProps {
   onClose?: () => void;
 }
 
-export const FlexCard: React.FC<FlexCardProps> = ({
+export const FlexCard: React.FC<BountyProfileCardProps> = ({
   profile,
   isSelf = false,
   editable = false,
@@ -40,6 +67,8 @@ export const FlexCard: React.FC<FlexCardProps> = ({
   roomStatusLabel,
   currentTask,
   saving = false,
+  bountyAnimKey = 0,
+  previousBounty,
   onSaveProfile,
   onToast,
   onClose,
@@ -51,7 +80,6 @@ export const FlexCard: React.FC<FlexCardProps> = ({
   const [photoDraft, setPhotoDraft] = useState(profile.avatarPhotoUrl || '');
   const [processingPhoto, setProcessingPhoto] = useState(false);
   const [imgError, setImgError] = useState(false);
-  const [copied, setCopied] = useState(false);
   const fileInputRef = React.useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -64,23 +92,21 @@ export const FlexCard: React.FC<FlexCardProps> = ({
     }
   }, [profile.displayName, profile.bio, profile.avatarEmoji, profile.avatarPhotoUrl, editing]);
 
-  const tier = getLevelTier(profile.level);
-  const highestTier = getLevelTier(profile.highestLevel);
-  const tierVisual = getTierVisualStyle(tier.key);
   const initials = (profile.displayName || 'PK').slice(0, 2).toUpperCase();
   const displayPhotoUrl = sanitizeAvatarPhotoUrl(editing ? photoDraft : profile.avatarPhotoUrl);
   const cleanGooglePhotoUrl = sanitizeAvatarPhotoUrl(googlePhotoUrl);
 
-  const handleCopyFlex = () => {
-    try {
-      navigator.clipboard.writeText(formatFlexCardText(profile));
-      setCopied(true);
-      onToast?.('Flex Card copied to clipboard!');
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      onToast?.('Could not copy Flex Card', 'err');
-    }
-  };
+  const fallbackSeed = computeSeedBounty(profile.level, profile.rawFocusHours);
+  const activeBounty = clampBountyValue(profile.bounty ?? fallbackSeed, fallbackSeed);
+  const peakBounty = Math.max(
+    activeBounty,
+    clampBountyValue(profile.peakBounty ?? activeBounty, activeBounty)
+  );
+  const bountyTierName = profile.bountyTier ?? getBountyTier(activeBounty, profile.rawFocusHours);
+  const tierVisual = getTierVisualStyle(bountyTierToRingKey(bountyTierName));
+  const tierProgress = getNextBountyTierProgress(activeBounty, profile.rawFocusHours);
+  const currentWeek = getIsoWeekKey();
+  const freezeAvailable = profile.streakFreezeWeek !== currentWeek;
 
   const handlePickPhotoFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -121,38 +147,38 @@ export const FlexCard: React.FC<FlexCardProps> = ({
       }}
       data-testid="userFlexCard"
     >
-      {/* Subtle Tier Aura Header */}
+      {/* Top Profile Banner */}
       <div
-        className="h-20 w-full relative"
+        className="w-full px-3.5 sm:px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap border-b border-white/[0.06]"
         style={{
           background: `radial-gradient(circle at 20% 20%, ${tierVisual.glowColor}, transparent 68%), linear-gradient(135deg, rgba(255,255,255,0.06), rgba(255,255,255,0.01))`,
         }}
       >
-        <div className="absolute top-3 left-4 flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap min-w-0">
           <span
-            className="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border"
+            className="px-2 py-0.5 rounded-md text-[10px] font-extrabold uppercase tracking-wider border shrink-0"
             style={{
               background: tierVisual.badgeBg,
               color: tierVisual.badgeText,
               borderColor: tierVisual.cardBorder,
             }}
           >
-            Season 1 · {tier.name}
+            {bountyTierName}
           </span>
           {isSelf && (
-            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/10 text-white/80">
+            <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white/10 text-white/80 shrink-0">
               You
             </span>
           )}
         </div>
 
-        <div className="absolute top-2.5 right-3 flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0 ml-auto">
           {editable && !editing && (
             <button
               type="button"
               onClick={() => setEditing(true)}
               data-testid="editProfileFlexBtn"
-              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-black/45 hover:bg-black/65 border border-white/15 text-white/90 transition-colors"
+              className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-black/45 hover:bg-black/65 border border-white/15 text-white/90 transition-colors whitespace-nowrap"
             >
               Edit Profile
             </button>
@@ -171,18 +197,19 @@ export const FlexCard: React.FC<FlexCardProps> = ({
         </div>
       </div>
 
-      {/* Avatar + Identity */}
-      <div className="px-4 sm:px-5 pb-4 sm:pb-5 -mt-10 relative">
-        <div className="flex items-end justify-between gap-3 flex-wrap">
+      {/* Main Content */}
+      <div className="px-3.5 sm:px-5 pt-3.5 pb-4 sm:pb-5 relative flex flex-col gap-3">
+        {/* Identity Header */}
+        <div className="flex items-center justify-between gap-2.5 flex-wrap">
           <div className="flex items-end gap-3 min-w-0">
             <div
-              className="w-[68px] h-[68px] rounded-full p-[3px] shrink-0"
+              className="w-[58px] h-[58px] rounded-full p-[2.5px] shrink-0"
               style={{
                 background: tierVisual.ringGradient,
-                boxShadow: `0 0 24px ${tierVisual.glowColor}`,
+                boxShadow: `0 0 20px ${tierVisual.glowColor}`,
               }}
             >
-              <div className="w-full h-full rounded-full bg-[#13141e] flex items-center justify-center text-xl font-extrabold tracking-tight text-white select-none overflow-hidden">
+              <div className="w-full h-full rounded-full bg-[#13141e] flex items-center justify-center text-lg font-extrabold tracking-tight text-white select-none overflow-hidden">
                 {displayPhotoUrl && !imgError ? (
                   <img
                     src={displayPhotoUrl}
@@ -204,35 +231,38 @@ export const FlexCard: React.FC<FlexCardProps> = ({
                 <h3 className="text-base sm:text-lg font-bold text-white truncate max-w-[210px]">
                   {profile.displayName}
                 </h3>
-                <LevelBadge level={profile.level} size="sm" showTier />
+                <BountyTierBadge tier={bountyTierName} size="sm" />
               </div>
               {roomStatusLabel ? (
                 <p className="text-[11.5px] text-white/65 mt-0.5 truncate">{roomStatusLabel}</p>
               ) : (
                 <p className="text-[11.5px] text-white/55 mt-0.5">
-                  Peak Rank: Lv.{profile.highestLevel} · {highestTier.icon} {highestTier.name}
+                  Peak Bounty: <strong className="text-amber-200">{formatPosterBounty(peakBounty)}</strong>
                 </p>
               )}
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={handleCopyFlex}
-            data-testid="copyFlexCardBtn"
-            className="px-2.5 py-1.5 rounded-lg text-[11px] font-semibold bg-white/[0.07] hover:bg-white/[0.14] border border-white/12 text-white/85 flex items-center gap-1.5 transition-colors shrink-0"
-            title="Copy Flex Card stats"
-          >
-            <Icon name="copy" className="w-3 h-3" />
-            <span>{copied ? 'Copied!' : 'Share Card'}</span>
-          </button>
+          {isSelf && (
+            <span
+              data-testid="streakFreezeStatus"
+              className={`px-2 py-1 rounded-lg text-[10.5px] font-semibold border ${
+                freezeAvailable
+                  ? 'bg-sky-500/15 border-sky-400/35 text-sky-200'
+                  : 'bg-white/5 border-white/10 text-white/50'
+              }`}
+              title="1 weekly Streak Freeze automatically protects your bounty and streak if you miss a day"
+            >
+              {freezeAvailable ? '🧊 Freeze Ready' : '🧊 Freeze Used'}
+            </span>
+          )}
         </div>
 
         {/* Inline Edit Form (only when editing self) */}
         {editing ? (
           <form
             onSubmit={handleSubmitEdit}
-            className="mt-3.5 p-3 rounded-xl bg-white/[0.04] border border-white/12 flex flex-col gap-2.5"
+            className="p-3 rounded-xl bg-white/[0.04] border border-white/12 flex flex-col gap-2.5"
             data-testid="profileEditForm"
           >
             <div className="flex flex-col gap-1.5">
@@ -359,7 +389,7 @@ export const FlexCard: React.FC<FlexCardProps> = ({
                 value={bioDraft}
                 onChange={e => setBioDraft(e.target.value)}
                 data-testid="profileBioInput"
-                placeholder="What are you grinding for this season?"
+                placeholder="What are you grinding for this Grand Line voyage?"
                 className="w-full px-3 py-1.5 rounded-lg bg-black/40 border border-white/15 text-xs text-white resize-none focus:outline-none focus:border-[var(--accent)]"
               />
             </div>
@@ -383,12 +413,12 @@ export const FlexCard: React.FC<FlexCardProps> = ({
             </div>
           </form>
         ) : (
-          <div className="mt-3 px-3 py-2.5 rounded-xl bg-white/[0.035] border border-white/8 text-xs text-white/80 leading-relaxed">
+          <div className="px-3 py-2 rounded-xl bg-white/[0.035] border border-white/8 text-xs text-white/80 leading-relaxed">
             {profile.bio ? (
               <span data-testid="profileBioText">“{profile.bio}”</span>
             ) : (
               <span className="text-white/40 italic" data-testid="profileBioText">
-                {editable ? 'Add a short study bio to customize your Flex Card.' : 'Locked in for Season 1.'}
+                {editable ? 'Add a short study bio to personalize your Wanted Poster.' : 'Sailing the Grand Line of Focus.'}
               </span>
             )}
             {currentTask && (
@@ -399,8 +429,81 @@ export const FlexCard: React.FC<FlexCardProps> = ({
           </div>
         )}
 
-        {/* 4 Core Flex Telemetry Tiles */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3">
+        {/* Current & Peak Bounty + Next-Tier Progress Bar */}
+        <div
+          className="p-3 rounded-xl bg-amber-950/25 border border-amber-500/25 flex flex-col gap-2"
+          data-testid="bountyProgressionCard"
+        >
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex flex-col">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-amber-200/65">
+                Current Bounty
+              </span>
+              <span
+                className="text-sm font-extrabold text-amber-200 tabular-nums"
+                data-testid="profileCurrentBounty"
+              >
+                {formatPosterBounty(activeBounty)}
+              </span>
+            </div>
+            <div className="flex flex-col text-right">
+              <span className="text-[10px] font-bold uppercase tracking-wider text-white/50">
+                Peak Bounty
+              </span>
+              <span
+                className="text-sm font-extrabold text-emerald-300 tabular-nums"
+                data-testid="profilePeakBounty"
+              >
+                {formatPosterBounty(peakBounty)}
+              </span>
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between text-[11px] font-semibold">
+              <span className="text-amber-100/90">
+                {tierProgress.currentTier.name}
+                {tierProgress.nextTier ? ` → ${tierProgress.nextTier.name}` : ''}
+              </span>
+              <span className="text-amber-300 tabular-nums" data-testid="bountyNextTierLabel">
+                {tierProgress.remainingLabel}
+              </span>
+            </div>
+            <div
+              className="w-full h-2 rounded-full bg-black/45 border border-white/10 overflow-hidden"
+              role="progressbar"
+              aria-valuenow={tierProgress.progressPercent}
+              aria-valuemin={0}
+              aria-valuemax={100}
+            >
+              <div
+                data-testid="bountyTierProgressBar"
+                className="h-full rounded-full transition-all duration-500"
+                style={{
+                  width: `${tierProgress.progressPercent}%`,
+                  background: 'linear-gradient(90deg, #d97706 0%, #fbbf24 100%)',
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* One Piece Wanted Poster (replaces Share Card) */}
+        <WantedPoster
+          username={profile.displayName}
+          bounty={activeBounty}
+          peakBounty={peakBounty}
+          bountyTier={bountyTierName}
+          totalFocusHours={profile.rawFocusHours}
+          avatarPhotoUrl={displayPhotoUrl}
+          avatarEmoji={profile.avatarEmoji}
+          animKey={bountyAnimKey}
+          previousBounty={previousBounty}
+          onToast={onToast}
+        />
+
+        {/* 4 Core Focus Telemetry Tiles */}
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <div className="p-2.5 rounded-xl bg-white/[0.04] border border-white/8 flex flex-col gap-0.5 min-w-0">
             <span className="text-[9.5px] font-semibold uppercase tracking-wider text-white/45 whitespace-nowrap">
               Focus Hours
@@ -435,10 +538,10 @@ export const FlexCard: React.FC<FlexCardProps> = ({
 
           <div className="p-2.5 rounded-xl bg-white/[0.04] border border-white/8 flex flex-col gap-0.5 min-w-0">
             <span className="text-[9.5px] font-semibold uppercase tracking-wider text-white/45 whitespace-nowrap">
-              Peak Rank
+              Peak Bounty
             </span>
-            <span className="text-sm font-extrabold text-emerald-300 tabular-nums" data-testid="flexPeakRankStat">
-              Lv.{profile.highestLevel}
+            <span className="text-sm font-extrabold text-amber-300 tabular-nums" data-testid="flexPeakBountyStat">
+              ฿ {formatCompactBountyNumber(peakBounty)}
             </span>
           </div>
         </div>
@@ -447,7 +550,7 @@ export const FlexCard: React.FC<FlexCardProps> = ({
   );
 };
 
-interface UserProfileModalProps extends FlexCardProps {
+interface UserProfileModalProps extends BountyProfileCardProps {
   isOpen: boolean;
   onClose: () => void;
 }
@@ -470,16 +573,19 @@ export const UserProfileModal: React.FC<UserProfileModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-fadeIn"
+      className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-black/75 backdrop-blur-md animate-fadeIn overflow-y-auto"
       role="dialog"
       aria-modal="true"
-      aria-label={`${rest.profile.displayName} Flex Card`}
+      aria-label={`${rest.profile.displayName} Wanted Poster`}
       onClick={e => {
         if (e.target === e.currentTarget) onClose();
       }}
       data-testid="userProfileModal"
     >
-      <div className="w-full max-w-[490px] animate-scaleUp" onClick={e => e.stopPropagation()}>
+      <div
+        className="w-full max-w-[490px] max-h-[92vh] overflow-y-auto rounded-2xl animate-scaleUp my-auto"
+        onClick={e => e.stopPropagation()}
+      >
         <FlexCard {...rest} onClose={onClose} />
       </div>
     </div>

@@ -4,16 +4,28 @@ import type { TimerState, Settings } from '../types';
 import { fmtClock } from '../lib/utils';
 import { t } from '../lib/i18n';
 import { Icon } from './Icons';
+import {
+  formatTimeDisplay,
+  getClockFontInlineStyle,
+  isEffectiveNowMode,
+} from '../lib/clockDisplay';
+import {
+  computeInfiniteElapsedMs,
+  formatCountUpClock,
+} from '../lib/infiniteEngine';
 
 interface AmbientTimerProps {
   timerState: TimerState;
   onToggleTimer: () => void;
   onResetTimer: () => void;
+  onFinishInfiniteTimer?: () => void;
   onSkipTimer: () => void;
   onRequestQuitHardcore?: () => void;
   lang: string;
   settings: Settings;
   zenMode: boolean;
+  nowMode?: boolean;
+  isRoomSyncedFollower?: boolean;
 }
 
 const AMBIENT_POS_KEY = 'peakus.ambient_timer_pos';
@@ -22,11 +34,14 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
   timerState,
   onToggleTimer,
   onResetTimer,
+  onFinishInfiniteTimer,
   onSkipTimer,
   onRequestQuitHardcore,
   lang,
   settings,
   zenMode,
+  nowMode,
+  isRoomSyncedFollower = false,
 }) => {
   // Load saved position or default to top-right
   const [position, setPosition] = useState<{ x: number; y: number }>(() => {
@@ -113,19 +128,30 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
     } catch {}
   };
 
-  const timeStr = fmtClock(timerState.remainingMs);
-  const phaseLabel =
-    timerState.phase === 'focus'
-      ? t('phaseFocus', lang as any)
-      : timerState.phase === 'short'
-      ? t('phaseShort', lang as any)
-      : t('phaseLong', lang as any);
+  const isInfinite =
+    settings.timer.mode === 'infinite' || timerState.mode === 'infinite';
+  const infiniteElapsedMs = isInfinite ? computeInfiniteElapsedMs(timerState) : 0;
+  const effectiveNow = isEffectiveNowMode(nowMode ?? settings.clock.nowMode);
+  const timeStr = formatTimeDisplay(
+    isInfinite ? formatCountUpClock(infiniteElapsedMs) : fmtClock(timerState.remainingMs),
+    effectiveNow
+  );
+  const phaseLabel = isInfinite
+    ? '∞ Infinite'
+    : timerState.phase === 'focus'
+    ? t('phaseFocus', lang as any)
+    : timerState.phase === 'short'
+    ? t('phaseShort', lang as any)
+    : t('phaseLong', lang as any);
 
   const isRunning = timerState.status === 'running';
-  const hardcoreMode = !!settings.timer.hardcoreMode;
-  const pauseLocked = hardcoreMode && isRunning;
+  const hardcoreMode = !!settings.timer.hardcoreMode && !isInfinite;
+  const pauseLocked = (hardcoreMode && isRunning) || isRoomSyncedFollower;
+  const showFinishBtn =
+    isInfinite && (timerState.status !== 'idle' || infiniteElapsedMs > 0) && Boolean(onFinishInfiniteTimer);
 
   const animDisabled = settings.appearance.animation === 'off';
+  const fontInlineStyle = getClockFontInlineStyle(settings.clock.style);
 
   return (
     <motion.div
@@ -252,13 +278,12 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
         </div>
       </div>
 
-      {/* Main Countdown Display */}
+      {/* Main Countdown / Count-Up / NOW Display */}
       <div
+        data-testid="ambientTimerReadout"
         style={{
-          fontFamily: 'var(--display-font)',
+          ...fontInlineStyle,
           fontSize: '32px',
-          fontWeight: 800,
-          letterSpacing: '-0.03em',
           lineHeight: 1,
           color: 'var(--clock-color, #ffffff)',
           textShadow: '0 2px 12px rgba(0,0,0,0.4)',
@@ -285,7 +310,9 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
           aria-label={isRunning ? t('pause', lang as any) : t('start', lang as any)}
           aria-disabled={pauseLocked}
           title={
-            pauseLocked
+            isRoomSyncedFollower
+              ? 'Host controls synced room timer'
+              : pauseLocked
               ? `${t('hardcoreMode', lang as any)}: Pausing disabled`
               : isRunning
               ? t('pause', lang as any)
@@ -313,24 +340,52 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
           <Icon name={isRunning ? 'pause' : 'play'} style={{ width: '14px', height: '14px' }} />
         </button>
 
+        {showFinishBtn && onFinishInfiniteTimer && (
+          <button
+            type="button"
+            onClick={onFinishInfiniteTimer}
+            aria-label={t('finishSession', lang as any)}
+            aria-disabled={isRoomSyncedFollower}
+            title={isRoomSyncedFollower ? 'Host controls synced room timer' : 'Finish & save session'}
+            style={{
+              height: '28px',
+              padding: '0 10px',
+              borderRadius: '999px',
+              background: 'rgba(16, 185, 129, 0.24)',
+              border: '1px solid rgba(52, 211, 153, 0.45)',
+              color: '#ecfdf5',
+              fontSize: '11px',
+              fontWeight: 700,
+              cursor: isRoomSyncedFollower ? 'not-allowed' : 'pointer',
+              opacity: isRoomSyncedFollower ? 0.4 : 1,
+              transition: 'all 0.15s',
+            }}
+          >
+            {t('finishSession', lang as any)}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onResetTimer}
           aria-label={t('reset', lang as any)}
-          title="Reset"
+          aria-disabled={isRoomSyncedFollower}
+          title={isRoomSyncedFollower ? 'Host controls synced room timer' : 'Reset'}
           style={{
             width: '28px',
             height: '28px',
             borderRadius: '50%',
             background: 'rgba(255, 255, 255, 0.08)',
             color: 'var(--muted)',
+            opacity: isRoomSyncedFollower ? 0.4 : 1,
             display: 'grid',
             placeItems: 'center',
-            cursor: 'pointer',
+            cursor: isRoomSyncedFollower ? 'not-allowed' : 'pointer',
             border: 'none',
             transition: 'all 0.15s',
           }}
           onMouseEnter={e => {
+            if (isRoomSyncedFollower) return;
             e.currentTarget.style.color = '#fff';
             e.currentTarget.style.background = 'rgba(255, 255, 255, 0.15)';
           }}
@@ -342,37 +397,45 @@ export const AmbientTimer: React.FC<AmbientTimerProps> = ({
           <Icon name="reset" style={{ width: '13px', height: '13px' }} />
         </button>
 
-        <button
-          type="button"
-          onClick={onSkipTimer}
-          aria-label={t('skip', lang as any)}
-          aria-disabled={hardcoreMode}
-          title={hardcoreMode ? `${t('hardcoreMode', lang as any)}: Skipping disabled` : 'Skip'}
-          style={{
-            width: '28px',
-            height: '28px',
-            borderRadius: '50%',
-            background: 'rgba(255, 255, 255, 0.08)',
-            color: 'var(--muted)',
-            opacity: hardcoreMode ? 0.38 : 1,
-            display: 'grid',
-            placeItems: 'center',
-            cursor: hardcoreMode ? 'not-allowed' : 'pointer',
-            border: 'none',
-            transition: 'all 0.15s',
-          }}
-          onMouseEnter={e => {
-            if (hardcoreMode) return;
-            e.currentTarget.style.color = '#fff';
-            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.15)';
-          }}
-          onMouseLeave={e => {
-            e.currentTarget.style.color = 'var(--muted)';
-            e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
-          }}
-        >
-          <Icon name="skip" style={{ width: '13px', height: '13px' }} />
-        </button>
+        {!isInfinite && (
+          <button
+            type="button"
+            onClick={onSkipTimer}
+            aria-label={t('skip', lang as any)}
+            aria-disabled={hardcoreMode || isRoomSyncedFollower}
+            title={
+              isRoomSyncedFollower
+                ? 'Host controls synced room timer'
+                : hardcoreMode
+                ? `${t('hardcoreMode', lang as any)}: Skipping disabled`
+                : 'Skip'
+            }
+            style={{
+              width: '28px',
+              height: '28px',
+              borderRadius: '50%',
+              background: 'rgba(255, 255, 255, 0.08)',
+              color: 'var(--muted)',
+              opacity: hardcoreMode || isRoomSyncedFollower ? 0.38 : 1,
+              display: 'grid',
+              placeItems: 'center',
+              cursor: hardcoreMode || isRoomSyncedFollower ? 'not-allowed' : 'pointer',
+              border: 'none',
+              transition: 'all 0.15s',
+            }}
+            onMouseEnter={e => {
+              if (hardcoreMode || isRoomSyncedFollower) return;
+              e.currentTarget.style.color = '#fff';
+              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.15)';
+            }}
+            onMouseLeave={e => {
+              e.currentTarget.style.color = 'var(--muted)';
+              e.currentTarget.style.background = 'rgba(255, 255, 255, 0.08)';
+            }}
+          >
+            <Icon name="skip" style={{ width: '13px', height: '13px' }} />
+          </button>
+        )}
       </div>
     </motion.div>
   );

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Icon } from './Icons';
 import type { Settings, ModeKey, Task, Session, LanguageCode, TimerState } from '../types';
 import { SCENES, SOLIDS, CATEGORIES, renderScene } from '../lib/scenes';
@@ -9,6 +9,11 @@ import { audioX } from '../lib/audio';
 import { sync } from '../lib/sync';
 import { Store } from '../lib/store';
 import { t } from '../lib/i18n';
+import {
+  getClockFontInlineStyle,
+  isEffectiveNowMode,
+  NOW_DISPLAY_TEXT,
+} from '../lib/clockDisplay';
 import { getActiveQuoteList } from '../lib/toxicQuotes';
 import { GOD_MODE_QUOTE_TAG } from '../lib/todoEngine';
 import {
@@ -32,18 +37,29 @@ import { FocusAnalyticsGraph } from './FocusAnalyticsGraph';
 import { type PomodoroPreset, saveCustomPreset, applyPresetToSettings } from '../lib/presets';
 import { PeakusMountainLogo } from './PeakusMountainLogo';
 import { CloudAccountSection } from './CloudAccountSection';
+import { PWAInstallButton } from './PWAInstallButton';
 import { StudyRoomPanel } from './StudyRoomModal';
 import type { StudyRoom, RoomMember, RoomMessage, RoomMemberProfileSnapshot, RoomSpace } from '../lib/studyRooms';
 import { auth } from '../lib/firebase';
 import { computeStats } from '../lib/statsEngine';
 import {
-  computeSeasonLevel,
-  formatHoursCompact,
-  HARDCORE_LEVEL_MULTIPLIER,
-  MAX_SEASON_LEVEL,
-  hoursRequiredForNextLevel,
-} from '../lib/levelEngine';
-import { LevelBadge } from './LevelBadge';
+  BOUNTY_HARDCORE_BONUS,
+  BOUNTY_STREAK_BONUS_MAX_DAYS,
+  BOUNTY_STREAK_BONUS_PER_DAY,
+} from '../lib/bountyConfig';
+import {
+  clampBountyValue,
+  computeSeedBounty,
+  formatCompactBountyNumber,
+  formatPosterBounty,
+  getBountyTier,
+  getIsoWeekKey,
+  getNextBountyTierProgress,
+  loadLocalBountyRecord,
+  type BountyRecord,
+} from '../lib/bountyEngine';
+import { toLocalDateKey } from '../lib/pomodoroEngine';
+import { BountyTierBadge } from './BountyTierBadge';
 import {
   TALLY_THEMES,
   getTallyTheme,
@@ -52,6 +68,23 @@ import {
   DEFAULT_CUSTOM_EMOJIS,
   type TallyTheme,
 } from '../lib/tallyThemes';
+import {
+  CLI_CONFIG_UPDATED_EVENT,
+  CLI_SYSTEM_PRESETS,
+  MAX_SAVED_CLI_INSTRUCTIONS,
+  clearCliApiKey,
+  deleteSavedInstruction,
+  isPlausibleGeminiKey,
+  loadCliApiKey,
+  loadCliConfig,
+  maskGeminiKey,
+  saveCliApiKey,
+  saveCliConfig,
+  selectSavedInstruction,
+  upsertSavedInstruction,
+  type CliGlobalConfig,
+  type CliSystemPresetId,
+} from '../lib/cliEngine';
 
 interface SettingsModalProps {
   open: boolean;
@@ -98,6 +131,7 @@ interface SettingsModalProps {
   roomChatWindowOpen?: boolean;
   onPopoutRoomChat?: () => void;
   userLevel?: number;
+  bountyRecord?: BountyRecord | null;
   profileSnapshot?: RoomMemberProfileSnapshot;
   followRoomSpace?: boolean;
   onToggleFollowRoomSpace?: () => void;
@@ -106,6 +140,10 @@ interface SettingsModalProps {
   onToggleSpaceMuted?: () => void;
   onChangeSpaceVolume?: (vol: number) => void;
   onSelectRoomSpace?: (space: RoomSpace | null) => Promise<void> | void;
+  onToggleRoomNowMode?: () => void;
+  onFinishInfiniteTimer?: () => void;
+  onToggleSyncedRoomTimer?: () => void;
+  roomJoinedAt?: number | null;
 }
 
 export type SettingsSectionKey =
@@ -118,6 +156,7 @@ export type SettingsSectionKey =
   | 'language'
   | 'rooms'
   | 'cloud'
+  | 'cli'
   | 'extras';
 type SectionKey = SettingsSectionKey;
 
@@ -171,6 +210,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   roomChatWindowOpen = false,
   onPopoutRoomChat,
   userLevel,
+  bountyRecord: bountyRecordProp = null,
   profileSnapshot,
   followRoomSpace = true,
   onToggleFollowRoomSpace,
@@ -179,11 +219,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToggleSpaceMuted,
   onChangeSpaceVolume,
   onSelectRoomSpace,
+  onToggleRoomNowMode,
+  onFinishInfiniteTimer,
+  onToggleSyncedRoomTimer,
+  roomJoinedAt = null,
 }) => {
+  const effectiveNowMode = isEffectiveNowMode(settings.clock.nowMode, activeRoom?.nowMode);
+  const clockFontStyle = getClockFontInlineStyle(settings.clock.style);
   const [section, setSection] = useState<SectionKey>('themes');
+  const [localBountyRecord, setLocalBountyRecord] = useState<BountyRecord | null>(() => loadLocalBountyRecord());
+  useEffect(() => {
+    const onBountyUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<BountyRecord>).detail;
+      if (detail) setLocalBountyRecord(detail);
+    };
+    window.addEventListener('peakus:bounty-updated', onBountyUpdated);
+    return () => window.removeEventListener('peakus:bounty-updated', onBountyUpdated);
+  }, []);
+  const activeBountyRecord = bountyRecordProp ?? localBountyRecord;
   useEffect(() => {
     if (open && requestedSection) {
       setSection(requestedSection);
+    }
+    if (open) {
+      setLocalBountyRecord(loadLocalBountyRecord());
     }
   }, [open, requestedSection]);
   const [editMode, setEditMode] = useState<ModeKey>(settings.mode);
@@ -251,6 +310,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [genSyncKey, setGenSyncKey] = useState('');
   const [, setSyncTick] = useState(0);
 
+  // CLI Config tab states
+  const [cliKey, setCliKey] = useState<string>(() => loadCliApiKey());
+  const [cliKeyDraft, setCliKeyDraft] = useState<string>(() => loadCliApiKey());
+  const [cliShowKey, setCliShowKey] = useState(false);
+  const [cliConfig, setCliConfig] = useState<CliGlobalConfig>(() => loadCliConfig());
+  const [cliSlotNameDraft, setCliSlotNameDraft] = useState<string>(() => {
+    const cfg = loadCliConfig();
+    const active = cfg.savedInstructions?.find(s => s.id === cfg.activeSavedInstructionId);
+    return active?.name || '';
+  });
+  const lastActiveSlotIdRef = useRef<string | null>(cliConfig.activeSavedInstructionId ?? null);
+
+  useEffect(() => {
+    const onUpdated = () => {
+      const next = loadCliConfig();
+      setCliConfig(next);
+      setCliKey(loadCliApiKey());
+      const nextActiveId = next.activeSavedInstructionId ?? null;
+      if (nextActiveId !== lastActiveSlotIdRef.current) {
+        lastActiveSlotIdRef.current = nextActiveId;
+        const active = next.savedInstructions?.find(s => s.id === nextActiveId);
+        if (active) setCliSlotNameDraft(active.name);
+      }
+    };
+    window.addEventListener(CLI_CONFIG_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(CLI_CONFIG_UPDATED_EVENT, onUpdated);
+  }, []);
+
   // Custom color hex draft states (supports live picker + manual hex typing)
   const [accentHexInput, setAccentHexInput] = useState(settings.appearance.accent || '#5e6ad2');
   const [clockHexInput, setClockHexInput] = useState(settings.clock.color || '#ffffff');
@@ -295,13 +382,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       badgeLive: !!currentRoomCode,
     },
     { key: 'cloud', label: 'Account', icon: 'cloud', dot: !!auth.currentUser },
+    { key: 'cli', label: t('tabCliConfig', lang) || 'CLI Config', icon: 'terminal' },
     { key: 'extras', label: t('tabExtras', lang), icon: 'sparkles' },
   ];
 
   useEffect(() => {
     if (!open) return;
     setEditMode(settings.mode);
+    const latestKey = loadCliApiKey();
+    setCliKey(latestKey);
+    setCliKeyDraft(latestKey);
+    setCliConfig(loadCliConfig());
   }, [open, settings.mode]);
+
+  useEffect(() => {
+    const syncCli = () => {
+      const latestKey = loadCliApiKey();
+      setCliKey(latestKey);
+      setCliKeyDraft(latestKey);
+      setCliConfig(loadCliConfig());
+    };
+    window.addEventListener(CLI_CONFIG_UPDATED_EVENT, syncCli);
+    return () => window.removeEventListener(CLI_CONFIG_UPDATED_EVENT, syncCli);
+  }, []);
 
   useEffect(() => {
     return sync.subscribe(() => {
@@ -695,18 +798,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               inset: 0,
               display: 'grid',
               placeItems: 'center',
-              fontFamily: 'var(--display-font)',
-              fontWeight: 800,
+              ...clockFontStyle,
               fontSize: 'clamp(32px, 5vw, 52px)',
               color: settings.clock.color || '#ffffff',
-              letterSpacing: '-0.03em',
               textShadow: '0 2px 18px rgba(0, 0, 0, 0.55)',
               userSelect: 'none',
               pointerEvents: 'none',
             }}
           >
-            {editMode === 'focus'
-              ? `${settings.timer.focus}:00`
+            {effectiveNowMode
+              ? NOW_DISPLAY_TEXT
+              : editMode === 'focus'
+              ? settings.timer.mode === 'infinite'
+                ? '00:00'
+                : `${settings.timer.focus}:00`
               : editMode === 'home'
               ? '12:00'
               : '1:01'}
@@ -2139,12 +2244,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <span
                     className="fclock"
                     style={{
-                      fontFamily: 'var(--display-font)',
-                      fontWeight: 800,
+                      ...(c.nowMode
+                        ? clockFontStyle
+                        : { fontFamily: 'var(--display-font)', fontWeight: 800 }),
                       fontSize: '34px',
                     }}
                   >
-                    {text}
+                    {c.nowMode ? NOW_DISPLAY_TEXT : text}
                   </span>
                 </span>
                 {n}
@@ -2154,6 +2260,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         <div className="card">
+          <div className="row center-y">
+            <div className="txt">
+              <b>{t('nowModeTitle', lang)}</b>
+              <span>{t('nowModeDesc', lang)}</span>
+            </div>
+            <button
+              type="button"
+              id="toggleNowMode"
+              data-testid="toggleNowMode"
+              className="switch"
+              role="switch"
+              aria-label={t('nowModeTitle', lang)}
+              aria-checked={!!c.nowMode}
+              onClick={() => updateSettingField('clock.nowMode', !c.nowMode)}
+            />
+          </div>
+
           <div className="row center-y">
             <div className="txt">
               <b>{t('flipClock', lang)}</b>
@@ -2239,15 +2362,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <button
                 key={v}
                 className="opt"
+                data-testid={`clockStyleBtn-${v}`}
                 aria-pressed={c.style === v}
                 onClick={() => updateSettingField('clock.style', v)}
               >
                 <span className="face photo" style={{ backgroundColor: '#1a103c' }}>
                   <span
-                    className={`clock style-${v}`}
-                    style={{ fontSize: '38px', color: '#fff' }}
+                    className={`clock style-${v}${c.nowMode ? ' is-now' : ''}`}
+                    style={{ fontSize: c.nowMode ? '32px' : '38px', color: '#fff' }}
                   >
-                    9:24
+                    {c.nowMode ? NOW_DISPLAY_TEXT : '9:24'}
                   </span>
                 </span>
                 {n}
@@ -2356,24 +2480,47 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   /* ----- Timer Tab Render ----- */
   const renderTimer = () => {
     const tSettings = settings.timer;
-    const pomo = tSettings.mode === 'pomodoro';
+    const infinite = !tSettings.hardcoreMode && tSettings.mode === 'infinite';
+    const pomo = !infinite && tSettings.mode === 'pomodoro';
     const activeTask = tasks.find(x => x.active && !x.deleted && !x.done);
+    const sampleFaceText = effectiveNowMode ? NOW_DISPLAY_TEXT : infinite ? '00:00' : '25:00';
+    const sampleFaceStyle = effectiveNowMode ? clockFontStyle : undefined;
 
     const timerStyles = [
-      ['default', 'Default', <span key="def" style={{ fontSize: '24px', fontWeight: 600 }}>25:00</span>],
+      [
+        'default',
+        'Default',
+        <span key="def" style={{ ...sampleFaceStyle, fontSize: '24px', fontWeight: sampleFaceStyle?.fontWeight ?? 600 }}>
+          {sampleFaceText}
+        </span>,
+      ],
       [
         'flip',
         'Flip',
-        <span key="flip" style={{ display: 'flex', gap: '6px' }}>
-          <b style={{ background: '#2a2a32', padding: '6px 9px', borderRadius: '5px', fontSize: '20px' }}>2</b>
-          <b style={{ background: '#2a2a32', padding: '6px 9px', borderRadius: '5px', fontSize: '20px' }}>5</b>
-        </span>,
+        effectiveNowMode ? (
+          <span key="flip" style={{ display: 'flex', gap: '4px', ...clockFontStyle }}>
+            {['N', 'O', 'W'].map(ch => (
+              <b key={ch} style={{ background: '#2a2a32', padding: '5px 8px', borderRadius: '5px', fontSize: '18px' }}>
+                {ch}
+              </b>
+            ))}
+          </span>
+        ) : (
+          <span key="flip" style={{ display: 'flex', gap: '6px' }}>
+            <b style={{ background: '#2a2a32', padding: '6px 9px', borderRadius: '5px', fontSize: '20px' }}>
+              {infinite ? '0' : '2'}
+            </b>
+            <b style={{ background: '#2a2a32', padding: '6px 9px', borderRadius: '5px', fontSize: '20px' }}>
+              {infinite ? '0' : '5'}
+            </b>
+          </span>
+        ),
       ],
       [
         'bar',
         'Progress Bar',
         <span key="bar" style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '6px' }}>
-          <small className="fsmall">25:00</small>
+          <small className="fsmall" style={sampleFaceStyle}>{sampleFaceText}</small>
           <i style={{ display: 'block', width: '110px', height: '7px', borderRadius: '9px', background: 'linear-gradient(90deg,#fff 62%,#555 62%)' }} />
         </span>,
       ],
@@ -2385,7 +2532,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <circle cx="18" cy="18" r="14" fill="none" stroke="#555" strokeWidth="5" />
             <circle cx="18" cy="18" r="14" fill="none" stroke="#fff" strokeWidth="5" strokeDasharray="88" strokeDashoffset="22" transform="rotate(-90 18 18)" />
           </svg>
-          <small className="fsmall">25:00</small>
+          <small className="fsmall" style={sampleFaceStyle}>{sampleFaceText}</small>
         </span>,
       ],
       [
@@ -2397,7 +2544,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <i key={i} style={{ width: '5px', height: '5px', background: '#fff', opacity: i < 17 ? 1 : 0.3 }} />
             ))}
           </span>
-          <small className="fsmall">25:00</small>
+          <small className="fsmall" style={sampleFaceStyle}>{sampleFaceText}</small>
         </span>,
       ],
       [
@@ -2408,7 +2555,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <circle cx="17" cy="17" r="15" fill="#555" />
             <path d="M17 17V2a15 15 0 1 1-15 15z" fill="#fff" />
           </svg>
-          <small className="fsmall">25:00</small>
+          <small className="fsmall" style={sampleFaceStyle}>{sampleFaceText}</small>
         </span>,
       ],
     ];
@@ -2425,14 +2572,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <label htmlFor="tmMode">{t('timerMode', lang)}</label>
             <select
               id="tmMode"
+              data-testid="selectTimerMode"
               value={tSettings.hardcoreMode ? 'pomodoro' : tSettings.mode}
               disabled={!!tSettings.hardcoreMode}
               onChange={e => updateSettingField('timer.mode', e.target.value)}
             >
               <option value="pomodoro">{t('pomoMode', lang)}</option>
               <option value="countdown">{t('countdownMode', lang)}</option>
+              <option value="infinite">{t('infiniteMode', lang)}</option>
             </select>
           </div>
+
+          {infinite && (
+            <div
+              data-testid="infiniteModeNotice"
+              style={{
+                marginTop: '10px',
+                padding: '12px 14px',
+                borderRadius: '12px',
+                background: 'rgba(var(--accent-rgb), 0.12)',
+                border: '1px solid rgba(var(--accent-rgb), 0.3)',
+                fontSize: '12.5px',
+                color: 'rgba(255,255,255,0.88)',
+                lineHeight: 1.5,
+              }}
+            >
+              <strong>∞ {t('infiniteMode', lang)}:</strong> {t('infiniteModeDesc', lang)}
+            </div>
+          )}
 
           {pomo && (
             <div className="row center-y">
@@ -2456,126 +2623,130 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           )}
 
-          <h3 style={{ marginTop: '14px' }}>{t('durationsTitle', lang)}</h3>
-          <p className="desc">{t('durationsDesc', lang)}</p>
+          {!infinite && (
+            <>
+              <h3 style={{ marginTop: '14px' }}>{t('durationsTitle', lang)}</h3>
+              <p className="desc">{t('durationsDesc', lang)}</p>
 
-          {/* Quick Apply Preset Chips */}
-          {pomo && presets.length > 0 && (
-            <div style={{ marginBottom: '16px' }}>
-              <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)', marginBottom: '8px' }}>
-                {t('presetsTitle', lang)}
-              </div>
-              <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                {presets.map(p => {
-                  const isCurrent =
-                    settings.timer.focus === p.focus &&
-                    settings.timer.short === p.short &&
-                    settings.timer.long === p.long;
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => onSelectPreset && onSelectPreset(p)}
-                      style={{
-                        padding: '6px 14px',
-                        borderRadius: '8px',
-                        fontSize: '12.5px',
-                        fontWeight: 650,
-                        backgroundColor: isCurrent ? 'var(--accent)' : 'rgba(255, 255, 255, 0.08)',
-                        border: isCurrent ? '1px solid rgba(255, 255, 255, 0.35)' : '1px solid rgba(255, 255, 255, 0.12)',
-                        color: isCurrent ? '#ffffff' : 'rgba(255, 255, 255, 0.8)',
-                        cursor: 'pointer',
-                        transition: 'all 0.15s ease',
-                      }}
-                    >
-                      {p.name} ({p.focus}m / {p.short}m)
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+              {/* Quick Apply Preset Chips */}
+              {pomo && presets.length > 0 && (
+                <div style={{ marginBottom: '16px' }}>
+                  <div style={{ fontSize: '12px', fontWeight: 600, color: 'var(--muted)', marginBottom: '8px' }}>
+                    {t('presetsTitle', lang)}
+                  </div>
+                  <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                    {presets.map(p => {
+                      const isCurrent =
+                        settings.timer.focus === p.focus &&
+                        settings.timer.short === p.short &&
+                        settings.timer.long === p.long;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => onSelectPreset && onSelectPreset(p)}
+                          style={{
+                            padding: '6px 14px',
+                            borderRadius: '8px',
+                            fontSize: '12.5px',
+                            fontWeight: 650,
+                            backgroundColor: isCurrent ? 'var(--accent)' : 'rgba(255, 255, 255, 0.08)',
+                            border: isCurrent ? '1px solid rgba(255, 255, 255, 0.35)' : '1px solid rgba(255, 255, 255, 0.12)',
+                            color: isCurrent ? '#ffffff' : 'rgba(255, 255, 255, 0.8)',
+                            cursor: 'pointer',
+                            transition: 'all 0.15s ease',
+                          }}
+                        >
+                          {p.name} ({p.focus}m / {p.short}m)
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
-          <div className="fields">
-            {pomo ? (
-              <>
-                <div className="field">
-                  <label>{t('focusDur', lang)}</label>
-                  <span className="num">
-                    <input
-                      type="number"
-                      min="1"
-                      max="240"
-                      value={tSettings.focus}
-                      onChange={e => updateSettingField('timer.focus', Number(e.target.value))}
-                    />
-                    <span>min</span>
-                  </span>
-                </div>
-                <div className="field">
-                  <label>{t('shortDur', lang)}</label>
-                  <span className="num">
-                    <input
-                      type="number"
-                      min="1"
-                      max="120"
-                      value={tSettings.short}
-                      onChange={e => updateSettingField('timer.short', Number(e.target.value))}
-                    />
-                    <span>min</span>
-                  </span>
-                </div>
-                <div className="field">
-                  <label>{t('longDur', lang)}</label>
-                  <span className="num">
-                    <input
-                      type="number"
-                      min="1"
-                      max="180"
-                      value={tSettings.long}
-                      onChange={e => updateSettingField('timer.long', Number(e.target.value))}
-                    />
-                    <span>min</span>
-                  </span>
-                </div>
-                <div className="field">
-                  <label>
-                    {t('sessionsUntilLong', lang)}
-                    {tSettings.hardcoreMode && (
-                      <span className="hardcore-lock-tag" style={{ marginLeft: '6px' }}>
-                        {t('hardcoreLockedBadge', lang)}
+              <div className="fields">
+                {pomo ? (
+                  <>
+                    <div className="field">
+                      <label>{t('focusDur', lang)}</label>
+                      <span className="num">
+                        <input
+                          type="number"
+                          min="1"
+                          max="240"
+                          value={tSettings.focus}
+                          onChange={e => updateSettingField('timer.focus', Number(e.target.value))}
+                        />
+                        <span>min</span>
                       </span>
-                    )}
-                  </label>
-                  <span className="num">
-                    <input
-                      type="number"
-                      min="1"
-                      max="12"
-                      disabled={!!tSettings.hardcoreMode}
-                      value={tSettings.hardcoreMode ? 4 : tSettings.cycles}
-                      onChange={e => updateSettingField('timer.cycles', Number(e.target.value))}
-                    />
-                    <span>ses.</span>
-                  </span>
-                </div>
-              </>
-            ) : (
-              <div className="field">
-                <label>{t('countdownDur', lang)}</label>
-                <span className="num">
-                  <input
-                    type="number"
-                    min="1"
-                    max="600"
-                    value={tSettings.countdown}
-                    onChange={e => updateSettingField('timer.countdown', Number(e.target.value))}
-                  />
-                  <span>min</span>
-                </span>
+                    </div>
+                    <div className="field">
+                      <label>{t('shortDur', lang)}</label>
+                      <span className="num">
+                        <input
+                          type="number"
+                          min="1"
+                          max="120"
+                          value={tSettings.short}
+                          onChange={e => updateSettingField('timer.short', Number(e.target.value))}
+                        />
+                        <span>min</span>
+                      </span>
+                    </div>
+                    <div className="field">
+                      <label>{t('longDur', lang)}</label>
+                      <span className="num">
+                        <input
+                          type="number"
+                          min="1"
+                          max="180"
+                          value={tSettings.long}
+                          onChange={e => updateSettingField('timer.long', Number(e.target.value))}
+                        />
+                        <span>min</span>
+                      </span>
+                    </div>
+                    <div className="field">
+                      <label>
+                        {t('sessionsUntilLong', lang)}
+                        {tSettings.hardcoreMode && (
+                          <span className="hardcore-lock-tag" style={{ marginLeft: '6px' }}>
+                            {t('hardcoreLockedBadge', lang)}
+                          </span>
+                        )}
+                      </label>
+                      <span className="num">
+                        <input
+                          type="number"
+                          min="1"
+                          max="12"
+                          disabled={!!tSettings.hardcoreMode}
+                          value={tSettings.hardcoreMode ? 4 : tSettings.cycles}
+                          onChange={e => updateSettingField('timer.cycles', Number(e.target.value))}
+                        />
+                        <span>ses.</span>
+                      </span>
+                    </div>
+                  </>
+                ) : (
+                  <div className="field">
+                    <label>{t('countdownDur', lang)}</label>
+                    <span className="num">
+                      <input
+                        type="number"
+                        min="1"
+                        max="600"
+                        value={tSettings.countdown}
+                        onChange={e => updateSettingField('timer.countdown', Number(e.target.value))}
+                      />
+                      <span>min</span>
+                    </span>
+                  </div>
+                )}
               </div>
-            )}
-          </div>
+            </>
+          )}
         </div>
 
         {/* 3 Custom Pomodoro Presets Card (Saved in browser) */}
@@ -2747,14 +2918,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {/* Flow Mode Toggle */}
           <div className="row center-y">
             <div className="txt">
-              <b>{t('flowMode', lang)}</b>
+              <b>
+                {t('flowMode', lang)}
+                {infinite && (
+                  <span className="hardcore-lock-tag" style={{ marginLeft: '6px' }}>
+                    Disabled in Infinite
+                  </span>
+                )}
+              </b>
               <span>{t('flowModeDesc', lang)}</span>
             </div>
             <button
-              className="switch"
+              id="toggleFlowMode"
+              className={`switch ${infinite ? 'locked' : ''}`}
               role="switch"
-              aria-checked={!!tSettings.flowMode}
-              onClick={() => updateSettingField('timer.flowMode', !tSettings.flowMode)}
+              aria-checked={infinite ? false : !!tSettings.flowMode}
+              aria-disabled={infinite}
+              onClick={() => {
+                if (infinite) {
+                  onToast('Flow Mode is not needed in Infinite Mode — timer already runs open-ended.', 'err');
+                  return;
+                }
+                updateSettingField('timer.flowMode', !tSettings.flowMode);
+              }}
             />
           </div>
 
@@ -2763,9 +2949,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="txt">
               <b>
                 {t('hardcoreMode', lang)}{' '}
-                <span className="hc-xp-pill">{HARDCORE_LEVEL_MULTIPLIER}× Level Speed</span>
+                <span className="hc-xp-pill">+{Math.round(BOUNTY_HARDCORE_BONUS * 100)}% Bounty Bonus</span>
+                {infinite && (
+                  <span
+                    data-testid="hardcoreInfiniteDisabledTag"
+                    className="hardcore-lock-tag"
+                    style={{ marginLeft: '6px' }}
+                  >
+                    Unavailable in Infinite
+                  </span>
+                )}
               </b>
-              <span>{t('hardcoreModeDesc', lang)}</span>
+              <span>
+                {infinite
+                  ? 'Hardcore Mode does not work on Infinite Mode.'
+                  : t('hardcoreModeDesc', lang)}
+              </span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
               {tSettings.hardcoreMode && onRequestQuitHardcore && (
@@ -2780,11 +2979,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
               <button
                 id="toggleHardcoreMode"
-                className="switch"
+                className={`switch ${infinite ? 'locked' : ''}`}
                 role="switch"
                 aria-label={t('hardcoreMode', lang)}
-                aria-checked={!!tSettings.hardcoreMode}
+                aria-checked={infinite ? false : !!tSettings.hardcoreMode}
+                aria-disabled={infinite}
                 onClick={() => {
+                  if (infinite) {
+                    onToast('Hardcore Mode does not work on Infinite Mode.', 'err');
+                    return;
+                  }
                   if (tSettings.hardcoreMode) {
                     onRequestQuitHardcore?.();
                     return;
@@ -2828,34 +3032,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             />
           </div>
 
-          <div className="row center-y">
-            <div className="txt">
-              <b>
-                {pomo ? t('autoBreak', lang) : 'Auto-restart'}
-                {tSettings.hardcoreMode && (
-                  <span className="hardcore-lock-tag" data-testid="autoBreakLockTag">
-                    {t('hardcoreLockedBadge', lang)}
-                  </span>
-                )}
-              </b>
-              <span>{pomo ? t('autoBreakDesc', lang) : 'Restart countdown on end.'}</span>
+          {!infinite && (
+            <div className="row center-y">
+              <div className="txt">
+                <b>
+                  {pomo ? t('autoBreak', lang) : 'Auto-restart'}
+                  {tSettings.hardcoreMode && (
+                    <span className="hardcore-lock-tag" data-testid="autoBreakLockTag">
+                      {t('hardcoreLockedBadge', lang)}
+                    </span>
+                  )}
+                </b>
+                <span>{pomo ? t('autoBreakDesc', lang) : 'Restart countdown on end.'}</span>
+              </div>
+              <button
+                id="toggleAutoBreak"
+                className={`switch ${tSettings.hardcoreMode ? 'locked' : ''}`}
+                role="switch"
+                aria-label={pomo ? t('autoBreak', lang) : 'Auto-restart'}
+                aria-checked={tSettings.hardcoreMode ? true : tSettings.autoBreak}
+                aria-disabled={!!tSettings.hardcoreMode}
+                onClick={() => {
+                  if (tSettings.hardcoreMode) {
+                    onToast('Locked in Hardcore Mode — Auto-start Breaks is mandatory!', 'err');
+                    return;
+                  }
+                  updateSettingField('timer.autoBreak', !tSettings.autoBreak);
+                }}
+              />
             </div>
-            <button
-              id="toggleAutoBreak"
-              className={`switch ${tSettings.hardcoreMode ? 'locked' : ''}`}
-              role="switch"
-              aria-label={pomo ? t('autoBreak', lang) : 'Auto-restart'}
-              aria-checked={tSettings.hardcoreMode ? true : tSettings.autoBreak}
-              aria-disabled={!!tSettings.hardcoreMode}
-              onClick={() => {
-                if (tSettings.hardcoreMode) {
-                  onToast('Locked in Hardcore Mode — Auto-start Breaks is mandatory!', 'err');
-                  return;
-                }
-                updateSettingField('timer.autoBreak', !tSettings.autoBreak);
-              }}
-            />
-          </div>
+          )}
 
           {pomo && (
             <div className="row center-y">
@@ -3343,8 +3549,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     const allStats = computeStats(sessions, tasks, settings.timer.streakGoal);
     const periodStats = computeStats(filteredSessions, tasks, settings.timer.streakGoal);
-    const seasonLevel = computeSeasonLevel(sessions, settings.timer.streakGoal);
-    const streakAtRisk = allStats.currentStreak > 0 && !allStats.todayGoalMet;
+    const todayKey = toLocalDateKey();
+    const rawFocusHours = allStats.totalFocusMs / 3600000;
+    const decayedToday =
+      activeBountyRecord?.streakResetDate === todayKey && allStats.todayFocusMs === 0;
+    const effectiveStreak = decayedToday ? 0 : allStats.currentStreak;
+    const fallbackSeed = computeSeedBounty(userLevel ?? 1, rawFocusHours);
+    const currentBounty = clampBountyValue(activeBountyRecord?.bounty ?? fallbackSeed, fallbackSeed);
+    const peakBounty = Math.max(
+      currentBounty,
+      clampBountyValue(activeBountyRecord?.peakBounty ?? currentBounty, currentBounty)
+    );
+    const bountyTier =
+      activeBountyRecord?.bountyTier ?? getBountyTier(currentBounty, rawFocusHours);
+    const tierProgress = getNextBountyTierProgress(currentBounty, rawFocusHours);
+    const freezeAvailable = activeBountyRecord?.streakFreezeWeek !== getIsoWeekKey();
+    const streakBonusPct =
+      Math.min(BOUNTY_STREAK_BONUS_MAX_DAYS, Math.max(0, effectiveStreak)) *
+      Math.round(BOUNTY_STREAK_BONUS_PER_DAY * 100);
+    const hardcoreBonusPct = Math.round(BOUNTY_HARDCORE_BONUS * 100);
 
     const weeks = heatSpan === '6m' ? 26 : 53;
     const heatCells = allStats.generateHeatmap(weeks).map(cell => (
@@ -3358,7 +3581,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const handleDeleteSession = (id: string) => {
       const next = sessions.filter(s => s.id !== id);
       onUpdateSessions(next);
-      Store.saveSessions(next);
       sync.touch();
     };
 
@@ -3374,83 +3596,72 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             : t('statsSubtitle', lang)}
         </p>
 
-        {/* Season 1 Level Card */}
-        <div className="card stats-level-card" data-testid="statsLevelCard">
+        {/* Focus Bounty Progression Card */}
+        <div className="card stats-level-card" data-testid="statsBountyCard">
           <div className="slc-top">
             <div className="slc-left">
               <div className="slc-eyebrow-row">
-                <span className="slc-season-pill">{seasonLevel.seasonLabel} · Cap Lv.{MAX_SEASON_LEVEL}</span>
-                {seasonLevel.streakPenaltyLevels > 0 ? (
-                  <span className="slc-penalty-pill" data-testid="statsStreakPenalty">
-                    ⚠️ Streak Loss -{seasonLevel.streakPenaltyLevels} Lv ({seasonLevel.streakPenaltyLevels}/{seasonLevel.maxPenaltyLevels} max)
+                <span className="slc-season-pill">🏴‍☠️ Focus Bounty</span>
+                {decayedToday ? (
+                  <span className="slc-penalty-pill" data-testid="statsBountyDecayPill">
+                    ⚠️ Bounty Decayed Today · Focus to Recover
                   </span>
-                ) : streakAtRisk ? (
-                  <span className="slc-risk-pill">
-                    ⏳ Complete {settings.timer.streakGoal}m today to protect your level
-                  </span>
+                ) : freezeAvailable ? (
+                  <span className="slc-safe-pill">🧊 Weekly Freeze Ready</span>
                 ) : (
-                  <span className="slc-safe-pill">🛡️ Streak Safe</span>
+                  <span className="slc-risk-pill">🧊 Weekly Freeze Used</span>
                 )}
               </div>
               <div className="slc-title-row">
-                <LevelBadge level={seasonLevel.level} size="md" showTier />
-                <span className="slc-cap-text">
-                  of {MAX_SEASON_LEVEL}
+                <span
+                  className="text-xl sm:text-2xl font-black text-amber-200 tabular-nums"
+                  data-testid="statsBountyValue"
+                >
+                  {formatPosterBounty(currentBounty)}
                 </span>
+                <BountyTierBadge tier={bountyTier} size="md" />
               </div>
             </div>
             <div className="slc-right">
-              <div className="slc-pct">{seasonLevel.progressPercent}%</div>
-              <div className="slc-next-txt">
-                {seasonLevel.isMaxLevel
-                  ? 'MAX SEASON RANK'
-                  : `${formatHoursCompact(seasonLevel.hoursRemainingForNext)} to Lv.${seasonLevel.level + 1}`}
+              <div className="slc-pct">{tierProgress.progressPercent}%</div>
+              <div className="slc-next-txt" data-testid="statsBountyNextLabel">
+                {tierProgress.remainingLabel}
               </div>
             </div>
           </div>
 
-          <div className="slc-bar-track" aria-label="Season level progress">
+          <div className="slc-bar-track" aria-label="Bounty tier progress">
             <div
               className="slc-bar-fill"
-              style={{ width: `${seasonLevel.isMaxLevel ? 100 : seasonLevel.progressPercent}%` }}
+              style={{ width: `${tierProgress.isMaxTier ? 100 : tierProgress.progressPercent}%` }}
             />
           </div>
 
           <div className="slc-metrics">
             <div className="slc-metric">
-              <span className="slc-m-label">Effective Hours</span>
-              <span className="slc-m-val">{formatHoursCompact(seasonLevel.effectiveFocusHours)}</span>
+              <span className="slc-m-label">Current Bounty</span>
+              <span className="slc-m-val tabular-nums">฿ {formatCompactBountyNumber(currentBounty)}</span>
             </div>
             <div className="slc-metric">
-              <span className="slc-m-label">Raw Focus</span>
-              <span className="slc-m-val">{formatHoursCompact(seasonLevel.rawFocusHours)}</span>
+              <span className="slc-m-label">Peak Bounty</span>
+              <span className="slc-m-val tabular-nums">฿ {formatCompactBountyNumber(peakBounty)}</span>
             </div>
             <div className="slc-metric is-hardcore">
-              <span className="slc-m-label">🔥 Hardcore {HARDCORE_LEVEL_MULTIPLIER}×</span>
-              <span className="slc-m-val">+{formatHoursCompact(seasonLevel.hardcoreBonusHours)}</span>
+              <span className="slc-m-label">🔥 Hardcore Bonus</span>
+              <span className="slc-m-val">+{hardcoreBonusPct}% ฿</span>
             </div>
-            <div className={`slc-metric ${seasonLevel.streakPenaltyLevels > 0 ? 'is-penalty' : ''}`}>
-              <span className="slc-m-label">Streak Penalty</span>
-              <span className="slc-m-val">
-                {seasonLevel.streakPenaltyLevels > 0
-                  ? `-${seasonLevel.streakPenaltyLevels} Lv`
-                  : '0 Lv'}
-              </span>
+            <div className="slc-metric">
+              <span className="slc-m-label">Streak Bonus</span>
+              <span className="slc-m-val">+{streakBonusPct}% ฿</span>
             </div>
           </div>
 
           <div className="slc-foot">
             <span>
-              Next level requires{' '}
-              <strong>
-                {seasonLevel.isMaxLevel
-                  ? 'Season Cap Reached'
-                  : `${hoursRequiredForNextLevel(seasonLevel.level).toFixed(2)}h`}
-              </strong>{' '}
-              (each level scales steeper up to Lv.{MAX_SEASON_LEVEL})
+              Base <strong>1M ฿/hr</strong> (+{hardcoreBonusPct}% Hardcore · +1%/d streak up to +20%) · Pirate King: <strong>฿ 5B &amp; 5,000h</strong>
             </span>
             <span className="slc-hardcore-tip">
-              🔥 Hardcore Mode levels you {HARDCORE_LEVEL_MULTIPLIER}× faster · Losing streaks costs up to -{seasonLevel.maxPenaltyLevels} levels
+              🧊 1 Weekly Streak Freeze protects missed days · Decay drops up to -15% down to 60% Peak Bounty
             </span>
           </div>
         </div>
@@ -3476,8 +3687,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               {t('currentStreak', lang)} <Icon name="flameO" />
             </div>
             <div className="s-val">
-              {allStats.currentStreak}{' '}
-              {allStats.currentStreak === 1 ? t('streakDaySingle', lang) : t('streakDays', lang)}
+              {effectiveStreak}{' '}
+              {effectiveStreak === 1 ? t('streakDaySingle', lang) : t('streakDays', lang)}
             </div>
             <div className="s-foot">
               {t('bestStreak', lang)}: {allStats.bestStreak} • {settings.timer.streakGoal}m/d
@@ -3568,11 +3779,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="legend">
             <span>Past</span>
             <span className="scale">
-              Less <i style={{ background: '#1a1a26' }} />
-              <i style={{ background: '#3b2a6b' }} />
-              <i style={{ background: '#5431a8' }} />
-              <i style={{ background: '#7440e0' }} />
-              <i style={{ background: '#a07bff' }} /> More
+              Less{' '}
+              <i style={{ background: 'rgba(255, 255, 255, 0.06)' }} />
+              <i style={{ background: 'color-mix(in srgb, var(--accent) 26%, rgba(255,255,255,0.04))' }} />
+              <i style={{ background: 'color-mix(in srgb, var(--accent) 50%, rgba(255,255,255,0.04))' }} />
+              <i style={{ background: 'color-mix(in srgb, var(--accent) 76%, rgba(255,255,255,0.04))' }} />
+              <i style={{ background: 'var(--accent)' }} /> More
             </span>
             <span>Today</span>
           </div>
@@ -3630,8 +3842,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                         <div className="h-s">
                           {d.toLocaleDateString(lang === 'ta' ? 'ta-IN' : 'en-US', { day: 'numeric', month: 'short' })} •{' '}
-                          {d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} -{' '}
-                          {e.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                          <span style={effectiveNowMode ? clockFontStyle : undefined}>
+                            {effectiveNowMode
+                              ? NOW_DISPLAY_TEXT
+                              : `${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} - ${e.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`}
+                          </span>
                         </div>
                       </div>
                       <div className="h-d">{fmtDur(s.ms)}</div>
@@ -3880,6 +4095,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
+        {/* Install Peakus App (PWA) Card */}
+        <PWAInstallButton variant="card" onToast={onToast} />
+
         <div className="card" data-testid="guiScaleCard">
           <div className="row center-y" style={{ alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap' }}>
             <div className="txt" style={{ flex: '1 1 220px' }}>
@@ -4029,6 +4247,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <span>Toggle StudyTube</span>
             <kbd>P</kbd>
             <span>Toggle PDF Studio</span>
+            <kbd>K</kbd>
+            <span>Toggle Peakus CLI</span>
             <kbd>,</kbd>
             <span>Open Settings</span>
             <kbd>Esc</kbd>
@@ -4086,9 +4306,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           onLeftRoom={onLeftRoom || (() => {})}
           roomChatWindowOpen={roomChatWindowOpen}
           onPopoutChatWindow={onPopoutRoomChat}
-          userLevel={userLevel ?? computeSeasonLevel(sessions, settings.timer.streakGoal).level}
+          userLevel={userLevel ?? 1}
           profileSnapshot={profileSnapshot}
           onUpdateSettingsName={name => updateSettingField('name', name)}
+          isInfiniteMode={settings.timer.mode === 'infinite'}
+          nowMode={!!settings.clock.nowMode}
+          clockStyle={settings.clock.style}
+          onToggleRoomNowMode={onToggleRoomNowMode}
+          onFinishInfiniteTimer={onFinishInfiniteTimer}
+          onToggleSyncedRoomTimer={onToggleSyncedRoomTimer}
+          roomJoinedAt={roomJoinedAt}
         />
       </div>
     );
@@ -4123,7 +4350,323 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           lang={lang}
           onUpdateSettingsName={name => updateSettingField('name', name)}
           onForceSync={onForceSync}
+          nowMode={effectiveNowMode}
+          clockStyle={settings.clock.style}
         />
+      </div>
+    );
+  };
+
+  /* ----- CLI Config Tab Render ----- */
+  const renderCliConfig = () => {
+    const handleSaveCliKeySubmit = (e: React.FormEvent) => {
+      e.preventDefault();
+      const cleaned = cliKeyDraft.trim();
+      if (!cleaned) {
+        clearCliApiKey();
+        setCliKey('');
+        onToast('Cleared local BYOK Gemini key.');
+        return;
+      }
+      if (!isPlausibleGeminiKey(cleaned)) {
+        onToast('Gemini key must be at least 20 characters with no spaces.', 'err');
+        return;
+      }
+      const saved = saveCliApiKey(cleaned);
+      setCliKey(saved);
+      onToast(`BYOK Gemini key saved locally (${maskGeminiKey(saved)})`);
+    };
+
+    const savedSlots = cliConfig.savedInstructions || [];
+    const activeSavedSlot = savedSlots.find(s => s.id === cliConfig.activeSavedInstructionId) || null;
+    const isSlotsFull = savedSlots.length >= MAX_SAVED_CLI_INSTRUCTIONS;
+
+    const handleSelectPreset = (presetId: CliSystemPresetId) => {
+      const preset = CLI_SYSTEM_PRESETS.find(p => p.id === presetId);
+      const next: CliGlobalConfig = {
+        ...cliConfig,
+        systemPresetId: presetId,
+        activeSavedInstructionId: null,
+        customSystemPrompt:
+          presetId === 'custom' ? cliConfig.customSystemPrompt : preset?.prompt || cliConfig.customSystemPrompt,
+      };
+      setCliConfig(saveCliConfig(next));
+      if (presetId !== 'custom') setCliSlotNameDraft('');
+      onToast(`CLI persona set to ${preset?.label || 'Custom'}`);
+    };
+
+    const handleSelectSavedSlot = (slotId: string) => {
+      const next = saveCliConfig(selectSavedInstruction(cliConfig, slotId));
+      lastActiveSlotIdRef.current = next.activeSavedInstructionId ?? null;
+      setCliConfig(next);
+      const picked = next.savedInstructions?.find(s => s.id === slotId);
+      if (picked) {
+        setCliSlotNameDraft(picked.name);
+        onToast(`Activated instruction "${picked.name}"`);
+      }
+    };
+
+    const handleSaveNewSlot = () => {
+      const result = upsertSavedInstruction(cliConfig, {
+        name: cliSlotNameDraft,
+        prompt: cliConfig.customSystemPrompt,
+      });
+      if (!result.saved) {
+        onToast(result.error || 'Unable to save instruction.', 'err');
+        return;
+      }
+      lastActiveSlotIdRef.current = result.config.activeSavedInstructionId ?? null;
+      const savedCfg = saveCliConfig(result.config);
+      setCliConfig(savedCfg);
+      setCliSlotNameDraft(result.saved.name);
+      onToast(`Saved "${result.saved.name}" (${savedCfg.savedInstructions?.length || 0}/${MAX_SAVED_CLI_INSTRUCTIONS})`);
+    };
+
+    const handleUpdateActiveSlot = () => {
+      if (!activeSavedSlot) return;
+      const result = upsertSavedInstruction(cliConfig, {
+        id: activeSavedSlot.id,
+        name: cliSlotNameDraft,
+        prompt: cliConfig.customSystemPrompt,
+      });
+      if (!result.saved) {
+        onToast(result.error || 'Unable to update instruction.', 'err');
+        return;
+      }
+      lastActiveSlotIdRef.current = result.config.activeSavedInstructionId ?? null;
+      const savedCfg = saveCliConfig(result.config);
+      setCliConfig(savedCfg);
+      setCliSlotNameDraft(result.saved.name);
+      onToast(`Updated "${result.saved.name}"`);
+    };
+
+    const handleDeleteSavedSlot = (slotId: string, slotName: string) => {
+      const next = deleteSavedInstruction(cliConfig, slotId);
+      lastActiveSlotIdRef.current = next.activeSavedInstructionId ?? null;
+      const savedCfg = saveCliConfig(next);
+      setCliConfig(savedCfg);
+      if (activeSavedSlot?.id === slotId) {
+        setCliSlotNameDraft('');
+      }
+      onToast(`Removed saved instruction "${slotName}"`);
+    };
+
+    return (
+      <div className="content-inner">
+        <h1 id="setTitle">{t('tabCliConfig', lang) || 'CLI Config'}</h1>
+        <p className="sub-t">
+          Manage your local BYOK Gemini API key and default terminal system instructions.
+        </p>
+
+        <form className="card" data-testid="settingsCliKeyCard" onSubmit={handleSaveCliKeySubmit}>
+          <div className="row center-y" style={{ marginBottom: '6px' }}>
+            <div className="txt">
+              <b>BYOK Gemini API Key</b>
+              <span>
+                Stored exclusively in this browser&apos;s local storage and forwarded via HTTPS header. Never synced to Cloud.
+              </span>
+            </div>
+            <span
+              style={{
+                fontSize: '12px',
+                fontWeight: 600,
+                color: cliKey ? 'var(--accent-text)' : 'var(--muted)',
+                fontVariantNumeric: 'tabular-nums',
+              }}
+            >
+              {cliKey ? maskGeminiKey(cliKey) : 'Not set'}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '12px' }}>
+            <input
+              type={cliShowKey ? 'text' : 'password'}
+              data-testid="settingsCliKeyInput"
+              value={cliKeyDraft}
+              onChange={e => setCliKeyDraft(e.target.value)}
+              placeholder="AIzaSy..."
+              autoComplete="off"
+              spellCheck={false}
+              aria-label="Gemini API key"
+              style={{ flex: '1 1 240px', fontFamily: 'var(--cli-mono, ui-monospace, monospace)' }}
+            />
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setCliShowKey(v => !v)}
+            >
+              {cliShowKey ? 'Hide' : 'Show'}
+            </button>
+            <button type="submit" data-testid="settingsCliKeySaveBtn" className="btn primary">
+              Save Key
+            </button>
+            {cliKey && (
+              <button
+                type="button"
+                data-testid="settingsCliKeyClearBtn"
+                className="btn"
+                onClick={() => {
+                  clearCliApiKey();
+                  setCliKey('');
+                  setCliKeyDraft('');
+                  onToast('Cleared local BYOK Gemini key.');
+                }}
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </form>
+
+        <div className="card" data-testid="settingsCliSystemCard">
+          <div className="row" style={{ marginBottom: '12px', paddingTop: 0, borderTop: 0 }}>
+            <div className="txt">
+              <b>System Instructions</b>
+              <span>
+                Shape reasoning style, tone, and output structure across Peakus CLI tabs.
+              </span>
+            </div>
+          </div>
+
+          <div className="seg outline-chips" role="group" aria-label="System instruction presets" style={{ marginBottom: '14px' }}>
+            {CLI_SYSTEM_PRESETS.map(preset => (
+              <button
+                key={preset.id}
+                type="button"
+                data-testid={`cliPreset-${preset.id}`}
+                aria-pressed={cliConfig.systemPresetId === preset.id && !activeSavedSlot}
+                onClick={() => handleSelectPreset(preset.id)}
+              >
+                {preset.label}
+              </button>
+            ))}
+          </div>
+
+          <div className="cli-saved-section" data-testid="settingsCliSavedSection">
+            <div className="cli-saved-head">
+              <span className="cli-saved-title">Saved Instructions</span>
+              <span className="cli-saved-count" data-testid="settingsCliSavedCount">
+                {savedSlots.length} / {MAX_SAVED_CLI_INSTRUCTIONS}
+              </span>
+            </div>
+
+            {savedSlots.length > 0 ? (
+              <div className="cli-saved-list" role="list" aria-label="Saved system instructions">
+                {savedSlots.map(slot => {
+                  const isActive = cliConfig.activeSavedInstructionId === slot.id && cliConfig.systemPresetId === 'custom';
+                  return (
+                    <div
+                      key={slot.id}
+                      role="listitem"
+                      className={`cli-saved-item ${isActive ? 'is-active' : ''}`}
+                      data-testid={`cliSavedSlot-${slot.id}`}
+                    >
+                      <button
+                        type="button"
+                        className="cli-saved-select"
+                        aria-pressed={isActive}
+                        onClick={() => handleSelectSavedSlot(slot.id)}
+                      >
+                        <span className="cli-saved-name">
+                          {slot.name}
+                          {isActive && <span className="cli-saved-active-tag"> · active</span>}
+                        </span>
+                        <span className="cli-saved-preview">{slot.prompt}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="cli-saved-del"
+                        aria-label={`Delete instruction ${slot.name}`}
+                        title={`Delete ${slot.name}`}
+                        onClick={() => handleDeleteSavedSlot(slot.id, slot.name)}
+                      >
+                        ×
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="cli-saved-empty">
+                No saved custom instructions yet. Name a prompt below and save up to {MAX_SAVED_CLI_INSTRUCTIONS}.
+              </p>
+            )}
+          </div>
+
+          <div className="cli-saved-editor-name">
+            <label htmlFor="cliInstructionNameInput" className="cli-saved-name-label">
+              Instruction Name
+            </label>
+            <input
+              id="cliInstructionNameInput"
+              type="text"
+              data-testid="settingsCliInstructionNameInput"
+              value={cliSlotNameDraft}
+              maxLength={48}
+              onChange={e => setCliSlotNameDraft(e.target.value)}
+              placeholder="e.g. Strict TypeScript Mentor, Biology Exam Coach..."
+            />
+          </div>
+
+          <textarea
+            data-testid="settingsCliSystemTextarea"
+            value={cliConfig.customSystemPrompt}
+            onChange={e => {
+              const next: CliGlobalConfig = {
+                ...cliConfig,
+                systemPresetId: 'custom',
+                customSystemPrompt: e.target.value,
+              };
+              setCliConfig(next);
+            }}
+            onBlur={() => {
+              saveCliConfig(cliConfig);
+            }}
+            placeholder="Write custom system instructions for Peakus CLI..."
+            rows={4}
+            style={{ width: '100%', fontFamily: 'ui-monospace, monospace', fontSize: '12.5px' }}
+          />
+
+          <div className="cli-saved-actions">
+            {isSlotsFull && !activeSavedSlot && (
+              <span className="cli-saved-limit-hint">
+                Max {MAX_SAVED_CLI_INSTRUCTIONS} saved slots reached — select a slot to update or delete one.
+              </span>
+            )}
+            <div className="cli-saved-btns">
+              {activeSavedSlot && (
+                <button
+                  type="button"
+                  data-testid="settingsCliUpdateSlotBtn"
+                  className="btn"
+                  onClick={handleUpdateActiveSlot}
+                >
+                  Update Slot
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="settingsCliSaveNewSlotBtn"
+                className="btn"
+                disabled={isSlotsFull}
+                onClick={handleSaveNewSlot}
+              >
+                Save as New ({savedSlots.length}/{MAX_SAVED_CLI_INSTRUCTIONS})
+              </button>
+              <button
+                type="button"
+                data-testid="settingsCliSystemSaveBtn"
+                className="btn primary"
+                onClick={() => {
+                  saveCliConfig(cliConfig);
+                  onToast('CLI system instructions updated.');
+                }}
+              >
+                Apply Instructions
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     );
   };
@@ -4183,6 +4726,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           {section === 'language' && renderLanguage()}
           {section === 'rooms' && renderRooms()}
           {section === 'cloud' && renderCloud()}
+          {section === 'cli' && renderCliConfig()}
           {section === 'extras' && renderExtras()}
         </div>
       </div>

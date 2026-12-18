@@ -131,6 +131,7 @@ export interface TranslationDictionary {
   tabStats: string;
   tabQuotes: string;
   tabLanguage: string;
+  tabCliConfig: string;
   tabExtras: string;
   tabData: string;
   
@@ -186,6 +187,8 @@ export interface TranslationDictionary {
   clockStyleTitle: string;
   clockSize: string;
   clockColor: string;
+  nowModeTitle: string;
+  nowModeDesc: string;
   restoreClock: string;
   
   // Timer settings
@@ -193,6 +196,9 @@ export interface TranslationDictionary {
   timerMode: string;
   pomoMode: string;
   countdownMode: string;
+  infiniteMode: string;
+  infiniteModeDesc: string;
+  finishSession: string;
   etaModeTitle: string;
   etaModeDesc: string;
   durationsTitle: string;
@@ -331,6 +337,8 @@ export interface TranslationDictionary {
   studyTubeDesc: string;
   pdfStudio: string;
   pdfStudioDesc: string;
+  peakusCli: string;
+  peakusCliDesc: string;
 
   // Hardcore Mode & Skip Warnings
   hardcoreMode: string;
@@ -472,6 +480,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     tabStats: 'Stats',
     tabQuotes: 'Quotes',
     tabLanguage: 'Language',
+    tabCliConfig: 'CLI Config',
     tabExtras: 'Extras',
     tabData: 'Data',
     
@@ -527,6 +536,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     clockStyleTitle: 'Clock & Timer Typography',
     clockSize: 'Clock Size',
     clockColor: 'Digits Color',
+    nowModeTitle: 'NOW Mode',
+    nowModeDesc: 'Replaces all displayed clocks and timers everywhere with "NOW" in your chosen font.',
     restoreClock: 'Restore Clock',
     
     // Timer settings
@@ -534,6 +545,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     timerMode: 'Timer Mode',
     pomoMode: 'Pomodoro (Focus + Breaks)',
     countdownMode: 'Simple Countdown',
+    infiniteMode: 'Infinite (Count Up)',
+    infiniteModeDesc: 'Counts up with Pause and Finish controls. Hardcore Mode & Independent Study Rooms are disabled in Infinite Mode.',
+    finishSession: 'Finish',
     etaModeTitle: 'Match Active Task Estimate',
     etaModeDesc: 'Session duration automatically matches remaining task estimate.',
     durationsTitle: 'Interval Durations',
@@ -608,12 +622,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     resetAll: 'Reset All to Defaults',
 
     // Pro Prank & First-time modal
-    proPrankHeading: 'Hey 👋, upgrade to the pro version to continue',
-    proPrankSub: 'Unlock limitless 4K YouTube live backgrounds, curated ambient audio, deep analytics, and cloud sync.',
-    proPrankContinue: 'Continue ($9.99/mo)',
-    proPrankCancel: 'Cancel',
-    proPrankPunchline: 'Focus should be free, just kidding 😂 this is free for life time',
-    proPrankSubPunchline: 'No subscriptions. No paywalls. No ads. Peakus is and will always remain completely free for everyone.',
+    proPrankHeading: 'Welcome to Peakus — Max Your Focus 🚀',
+    proPrankSub: 'This application is exceptionally feature-rich with advanced study tools, ambient audio, live rooms, and AI capabilities. While it may appear feature-dense at first glance, every module is meticulously designed to eliminate distractions and elevate your workflow.',
+    proPrankContinue: 'Explore Features',
+    proPrankCancel: 'Got it',
+    proPrankPunchline: 'Performance Note & Our Guarantee 💡',
+    proPrankSubPunchline: 'Peakus runs at peak performance on desktop PCs and modern browsers. Older mobile devices may experience heavier resource usage due to immersive live animations and background audio streams. Plus, Peakus is 100% free for life with no subscriptions or ads!',
     proPrankCta: "Let's Focus! 🚀",
 
     // Saved Links & Analytics
@@ -644,7 +658,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
 
     // Flow Mode
     flowMode: 'Flow Mode (Continue Flow)',
-    flowModeDesc: 'Ask to extend focus by 10 minutes when a session finishes before taking a break.',
+    flowModeDesc: 'Ask to extend focus by 10 minutes when a session finishes before taking a break or finishing.',
     flowActive: 'Flow Mode Active',
     continueFlowTitle: 'Want to continue your flow?',
     continueFlowDesc: 'Great focus session! Would you like to add 10 more minutes to stay in your flow, or start your break?',
@@ -670,6 +684,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     studyTubeDesc: 'Distraction-free YouTube lectures & lo-fi focus player',
     pdfStudio: 'PDF Studio',
     pdfStudioDesc: 'Read, annotate, highlight & ask AI study bot on PDF documents',
+    peakusCli: 'Peakus CLI',
+    peakusCliDesc: 'BYOK Gemini terminal with think modes, uploads & tools',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'Hardcore Mode',
@@ -810,6 +826,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     tabStats: 'புள்ளிவிவரம்',
     tabQuotes: 'பொன்மொழிகள்',
     tabLanguage: 'மொழி (Language)',
+    tabCliConfig: 'CLI கட்டமைப்பு',
     tabExtras: 'கூடுதல்',
     tabData: 'தரவு',
     
@@ -865,6 +882,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     clockStyleTitle: 'கடிகார எழுத்துரு வடிவம்',
     clockSize: 'கடிகார அளவு',
     clockColor: 'எண்களின் வண்ணம்',
+    nowModeTitle: 'NOW முறை (NOW Mode)',
+    nowModeDesc: 'அனைத்து இடங்களிலும் நேரத்தை "NOW" என உங்கள் தேர்ந்தெடுத்த எழுத்துருவில் மாற்றும்.',
     restoreClock: 'கடிகாரத்தை மீட்டமை',
     
     // Timer settings
@@ -872,6 +891,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     timerMode: 'நேரமானி முறை',
     pomoMode: 'பொமடோரோ (கவனம் + இடைவேளை)',
     countdownMode: 'எளிய பின்னணிக்கணிப்பு (Countdown)',
+    infiniteMode: 'முடிவிலி (Infinite Count-Up)',
+    infiniteModeDesc: 'மேல்நோக்கி நேரம் எண்ணும்; இடைநிறுத்தவும் முடிக்கவும் முடியும். ஹார்ட்கோர் & தனிப்பயன் அறை பயன்முறை இதில் இயங்காது.',
+    finishSession: 'நிறைவு செய்',
     etaModeTitle: 'செயலில் உள்ள பணியின் காலஅளவை அமை',
     etaModeDesc: 'பணிக்கு நிர்ணயித்த நேரத்திற்கு ஏற்ப நேரமானி இயங்கும்.',
     durationsTitle: 'கால அளவுகள்',
@@ -946,12 +968,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     resetAll: 'அனைத்தையும் இயல்புநிலைக்கு மாற்று',
 
     // Pro Prank & First-time modal
-    proPrankHeading: 'Hey 👋, upgrade to the pro version to continue',
-    proPrankSub: '4K நேரடி பின்னணிகள், லோஃபி இசை, முழு புள்ளிவிவரங்கள் மற்றும் மேகக்கணி ஒத்திசைவு பெறுங்கள்.',
-    proPrankContinue: 'தொடரவும் (Continue $9.99/mo)',
-    proPrankCancel: 'ரத்து செய் (Cancel)',
-    proPrankPunchline: 'Focus should be free, just kidding 😂 this is free for life time',
-    proPrankSubPunchline: 'சந்தா எதுவும் தேவையில்லை! விளம்பரங்கள் இல்லை. Peakus எப்போதும் அனைவருக்கும் வாழ்நாள் முழுவதும் 100% இலவசம்.',
+    proPrankHeading: 'Peakus-க்கு உங்களை வரவேற்கிறோம் 🚀',
+    proPrankSub: 'இந்த பயன்பாட்டில் பல மேம்பட்ட படிப்பு கருவிகள், ஒலிகள் மற்றும் AI அம்சங்கள் உள்ளன. ஆரம்பத்தில் சற்று அதிகமாகத் தோன்றினாலும், ஒவ்வொரு பகுதியும் உங்கள் கவனத்தை அதிகரிக்கவே வடிவமைக்கப்பட்டுள்ளது.',
+    proPrankContinue: 'தொடரவும்',
+    proPrankCancel: 'புரிந்தது',
+    proPrankPunchline: 'சாதனச் செயல்திறன் குறிப்பு 💡',
+    proPrankSubPunchline: 'Peakus கணினிகள் மற்றும் நவீன மொபைல்களில் மிகச் சிறப்பாக இயங்கும். பழைய மொபைல்கள் கனமான அனிமேஷன்கள் மற்றும் ஒலிகளால் சிரமப்படலாம். மேலும் Peakus எப்போதும் 100% இலவசம்!',
     proPrankCta: "கவனத்தைத் தொடங்குவோம்! 🚀",
 
     // Saved Links & Analytics
@@ -1008,6 +1030,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     studyTubeDesc: 'கவனச்சிதறல் இல்லாத யூடியூப் படிப்பு வீடியோக்கள் & லோஃபி இசை',
     pdfStudio: 'பிடிஎஃப் ஸ்டுடியோ (PDF Studio)',
     pdfStudioDesc: 'பிடிஎஃப் வாசிப்பு, குறிப்புகள், சிறப்பம்சங்கள் மற்றும் AI படிப்பு உதவியாளர்',
+    peakusCli: 'Peakus CLI',
+    peakusCliDesc: 'BYOK Gemini முனையம் — Think முறைகள், கோப்புகள் மற்றும் கருவிகள்',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'ஹார்ட்கோர் முறை (Hardcore Mode)',
@@ -1148,6 +1172,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     tabStats: 'Estadísticas',
     tabQuotes: 'Frases',
     tabLanguage: 'Idioma',
+    tabCliConfig: 'Config CLI',
     tabExtras: 'Extras',
     tabData: 'Datos',
     
@@ -1203,6 +1228,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     clockStyleTitle: 'Tipografía del reloj y temporizador',
     clockSize: 'Tamaño del reloj',
     clockColor: 'Color de cifras',
+    nowModeTitle: 'Modo NOW',
+    nowModeDesc: 'Reemplaza la hora y los temporizadores en todas partes por "NOW" con la tipografía elegida.',
     restoreClock: 'Restaurar reloj',
     
     // Timer settings
@@ -1210,6 +1237,9 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     timerMode: 'Modo del temporizador',
     pomoMode: 'Pomodoro (foco + descansos)',
     countdownMode: 'Cuenta regresiva simple',
+    infiniteMode: 'Infinito (Cuenta progresiva)',
+    infiniteModeDesc: 'Cuenta hacia arriba con Pausar y Terminar. El modo Hardcore y las salas independientes no están disponibles.',
+    finishSession: 'Terminar',
     etaModeTitle: 'Usar estimación de la tarea',
     etaModeDesc: 'El foco dura lo que falta de la estimación de la tarea activa.',
     durationsTitle: 'Duraciones',
@@ -1284,12 +1314,12 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     resetAll: 'Restablecer todo',
 
     // Pro Prank & First-time modal
-    proPrankHeading: 'Hey 👋, upgrade to the pro version to continue',
-    proPrankSub: 'Desbloqueá fondos 4K ilimitados de YouTube, audio lo-fi, analíticas avanzadas y sincronización.',
-    proPrankContinue: 'Continuar ($9.99/mo)',
-    proPrankCancel: 'Cancelar',
-    proPrankPunchline: 'Focus should be free, just kidding 😂 this is free for life time',
-    proPrankSubPunchline: 'Sin suscripciones ni anuncios ni muros de pago. Peakus es 100% gratis de por vida para todos.',
+    proPrankHeading: 'Bienvenido a Peakus 🚀',
+    proPrankSub: 'Esta aplicación cuenta con numerosas herramientas de estudio, audio ambiente y funciones avanzadas. Aunque al principio pueda parecer extensa, cada módulo está diseñado para potenciar tu productividad.',
+    proPrankContinue: 'Explorar',
+    proPrankCancel: 'Entendido',
+    proPrankPunchline: 'Nota de Rendimiento 💡',
+    proPrankSubPunchline: 'Peakus funciona de manera óptima en ordenadores y dispositivos modernos; los móviles antiguos pueden requerir más recursos debido a las animaciones y secuencias de audio. ¡Peakus es 100% gratis de por vida!',
     proPrankCta: "¡A concentrarse! 🚀",
 
     // Saved Links & Analytics
@@ -1346,6 +1376,8 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDictionary> = {
     studyTubeDesc: 'Clases de YouTube sin distracciones y reproductor lo-fi',
     pdfStudio: 'PDF Studio',
     pdfStudioDesc: 'Lee, anota, resalta y consulta al bot de estudio sobre tus PDFs',
+    peakusCli: 'Peakus CLI',
+    peakusCliDesc: 'Terminal IA BYOK Gemini con modos Think y herramientas',
 
     // Hardcore Mode & Skip Warnings
     hardcoreMode: 'Modo Hardcore',

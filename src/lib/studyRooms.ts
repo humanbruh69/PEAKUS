@@ -17,11 +17,21 @@ import { TimerState } from '../types';
 import { pickNextHostMember, sortRoomMessagesChronologically } from './roomEngine';
 import { clampSeasonLevel } from './levelEngine';
 import { sanitizeAvatarEmoji, sanitizeAvatarPhotoUrl, sanitizeBio } from './profileEngine';
+import type { BountyTierName } from './bountyConfig';
+import { clampBountyValue, sanitizeBountyTier } from './bountyEngine';
 import type { RoomSpace } from './spacesCatalog';
 
-export type { RoomSpace };
+import {
+  computeInfiniteElapsedMs,
+  serializeRunsForFirestore,
+  type FirestoreRunRange,
+  type InfiniteFinishEvent,
+} from './infiniteEngine';
+
+export type { RoomSpace, InfiniteFinishEvent };
 
 export interface StudyRoomTimer {
+  mode?: 'pomodoro' | 'countdown' | 'infinite';
   status: string;
   phase: string;
   remainingMs: number;
@@ -29,6 +39,17 @@ export interface StudyRoomTimer {
   cycle: number;
   startedAt: number | null;
   targetEndTime?: number | null;
+  elapsedMs?: number;
+  runs?: FirestoreRunRange[];
+  runStart?: number | null;
+  sessionId?: string | null;
+  finishEvent?: {
+    id: string;
+    sessionId: string;
+    finishedAt: number;
+    totalElapsedMs: number;
+    runs: FirestoreRunRange[];
+  } | null;
 }
 
 export interface StudyRoom {
@@ -37,6 +58,7 @@ export interface StudyRoom {
   hostId: string;
   hostName: string;
   timerMode: 'synced' | 'independent';
+  nowMode?: boolean;
   timer?: StudyRoomTimer | null;
   locked?: boolean;
   closed?: boolean;
@@ -59,21 +81,32 @@ export interface RoomMemberProfileSnapshot {
   totalFocusHours?: number;
   hardcorePercent?: number;
   streakDays?: number;
+  bounty?: number;
+  peakBounty?: number;
+  bountyTier?: BountyTierName;
 }
 
 export interface RoomMemberTimerSnapshot {
+  mode?: 'pomodoro' | 'countdown' | 'infinite';
   phase: 'focus' | 'short' | 'long';
   remainingMs: number;
   targetEndAt?: number | null;
+  elapsedMs?: number;
+  runStart?: number | null;
+  nowMode?: boolean;
 }
 
 export interface RoomMember {
   userId: string;
   displayName: string;
   status: 'focusing' | 'break' | 'idle';
+  timerMode?: 'pomodoro' | 'countdown' | 'infinite';
   timerPhase?: 'focus' | 'short' | 'long';
   timerRemainingMs?: number;
   timerTargetEndAt?: number | null;
+  timerElapsedMs?: number;
+  timerRunStart?: number | null;
+  nowMode?: boolean;
   currentTask?: string;
   activeTaskDone?: boolean;
   hardcoreMode?: boolean;
@@ -85,6 +118,9 @@ export interface RoomMember {
   totalFocusHours?: number;
   hardcorePercent?: number;
   streakDays?: number;
+  bounty?: number;
+  peakBounty?: number;
+  bountyTier?: BountyTierName;
   todayFocusMs: number;
   isHost: boolean;
   joinedAt: number;
@@ -179,6 +215,8 @@ export async function createStudyRoom(
     sharedGoalTargetMs?: number;
     maxMembers?: number;
     hardcoreMode?: boolean;
+    isInfiniteMode?: boolean;
+    nowMode?: boolean;
     level?: number;
     profile?: RoomMemberProfileSnapshot;
   }
@@ -193,24 +231,49 @@ export async function createStudyRoom(
   const displayName = getCurrentUserName();
   const now = Date.now();
   const clampedLevel = clampSeasonLevel(options?.level ?? 1);
+  const isInfinite = Boolean(options?.isInfiniteMode || currentTimer?.mode === 'infinite');
+  // Infinite Mode rooms strictly disallow 'independent' — host-synced only.
+  const effectiveTimerMode: 'synced' | 'independent' = isInfinite ? 'synced' : timerMode;
+  const effectiveHardcore = isInfinite ? false : !!options?.hardcoreMode;
+  const infiniteElapsedMs = isInfinite && currentTimer ? computeInfiniteElapsedMs(currentTimer, now) : 0;
 
   const newRoom: StudyRoom = {
     code,
     name: (name.trim() || `${displayName}'s Study Room`).slice(0, 80),
     hostId: user.uid,
     hostName: displayName,
-    timerMode,
+    timerMode: effectiveTimerMode,
+    nowMode: !!options?.nowMode,
     timer:
-      timerMode === 'synced' && currentTimer
-        ? {
-            status: currentTimer.status,
-            phase: currentTimer.phase,
-            remainingMs: currentTimer.remainingMs,
-            durationMs: currentTimer.durationMs,
-            cycle: currentTimer.cycle,
-            startedAt: currentTimer.startedAt ?? null,
-            targetEndTime: currentTimer.targetEndTime ?? null,
-          }
+      effectiveTimerMode === 'synced'
+        ? isInfinite
+          ? {
+              mode: 'infinite',
+              status: currentTimer?.mode === 'infinite' ? currentTimer.status : 'idle',
+              phase: 'focus',
+              remainingMs: 0,
+              durationMs: 0,
+              cycle: currentTimer?.cycle || 0,
+              startedAt: currentTimer?.mode === 'infinite' ? (currentTimer.startedAt ?? null) : null,
+              targetEndTime: null,
+              elapsedMs: infiniteElapsedMs,
+              runs: currentTimer?.mode === 'infinite' ? serializeRunsForFirestore(currentTimer.runs) : [],
+              runStart: currentTimer?.mode === 'infinite' ? (currentTimer.runStart ?? null) : null,
+              sessionId: currentTimer?.mode === 'infinite' ? (currentTimer.sessionId ?? null) : null,
+              finishEvent: null,
+            }
+          : currentTimer
+          ? {
+              mode: currentTimer.mode || 'pomodoro',
+              status: currentTimer.status,
+              phase: currentTimer.phase,
+              remainingMs: currentTimer.remainingMs,
+              durationMs: currentTimer.durationMs,
+              cycle: currentTimer.cycle,
+              startedAt: currentTimer.startedAt ?? null,
+              targetEndTime: currentTimer.targetEndTime ?? null,
+            }
+          : null
         : null,
     locked: false,
     closed: false,
@@ -226,7 +289,9 @@ export async function createStudyRoom(
   };
 
   const initialPhase: 'focus' | 'short' | 'long' =
-    currentTimer?.phase === 'short' || currentTimer?.phase === 'long'
+    isInfinite
+      ? 'focus'
+      : currentTimer?.phase === 'short' || currentTimer?.phase === 'long'
       ? currentTimer.phase
       : 'focus';
 
@@ -235,19 +300,24 @@ export async function createStudyRoom(
     displayName,
     status:
       currentTimer?.status === 'running'
-        ? currentTimer.phase === 'focus'
+        ? initialPhase === 'focus'
           ? 'focusing'
           : 'break'
         : 'idle',
+    timerMode: isInfinite ? 'infinite' : currentTimer?.mode || 'pomodoro',
     timerPhase: initialPhase,
-    timerRemainingMs: Math.max(0, Number(currentTimer?.remainingMs) || 0),
+    timerRemainingMs: isInfinite ? 0 : Math.max(0, Number(currentTimer?.remainingMs) || 0),
     timerTargetEndAt:
-      currentTimer?.status === 'running' && typeof currentTimer.targetEndTime === 'number'
+      !isInfinite && currentTimer?.status === 'running' && typeof currentTimer.targetEndTime === 'number'
         ? currentTimer.targetEndTime
         : null,
+    timerElapsedMs: isInfinite ? infiniteElapsedMs : 0,
+    timerRunStart:
+      isInfinite && currentTimer?.status === 'running' ? (currentTimer.runStart ?? now) : null,
+    nowMode: !!options?.nowMode,
     currentTask: (activeTask || '').slice(0, 120),
     activeTaskDone: false,
-    hardcoreMode: !!options?.hardcoreMode,
+    hardcoreMode: effectiveHardcore,
     level: clampedLevel,
     highestLevel: Math.max(clampedLevel, clampSeasonLevel(options?.profile?.highestLevel ?? clampedLevel)),
     bio: sanitizeBio(options?.profile?.bio),
@@ -256,6 +326,17 @@ export async function createStudyRoom(
     totalFocusHours: Math.max(0, Number(options?.profile?.totalFocusHours) || 0),
     hardcorePercent: Math.min(100, Math.max(0, Math.round(Number(options?.profile?.hardcorePercent) || 0))),
     streakDays: Math.max(0, Math.floor(Number(options?.profile?.streakDays) || 0)),
+    ...(typeof options?.profile?.bounty === 'number'
+      ? {
+          bounty: clampBountyValue(options.profile.bounty),
+          peakBounty: clampBountyValue(options.profile.peakBounty ?? options.profile.bounty),
+          bountyTier: sanitizeBountyTier(
+            options.profile.bountyTier,
+            options.profile.bounty,
+            options.profile.totalFocusHours
+          ),
+        }
+      : {}),
     todayFocusMs,
     isHost: true,
     joinedAt: now,
@@ -341,14 +422,18 @@ export async function joinStudyRoom(
       status: currentTimerStatus,
       ...(timerSnapshot
         ? {
+            timerMode: timerSnapshot.mode || 'pomodoro',
             timerPhase: timerSnapshot.phase,
             timerRemainingMs: Math.max(0, Number(timerSnapshot.remainingMs) || 0),
             timerTargetEndAt: timerSnapshot.targetEndAt ?? null,
+            timerElapsedMs: Math.max(0, Number(timerSnapshot.elapsedMs) || 0),
+            timerRunStart: timerSnapshot.runStart ?? null,
+            nowMode: !!timerSnapshot.nowMode,
           }
         : {}),
       currentTask: (activeTask || '').slice(0, 120),
       activeTaskDone: false,
-      hardcoreMode,
+      hardcoreMode: room.timer?.mode === 'infinite' ? false : hardcoreMode,
       level: clampedLevel,
       highestLevel: Math.max(clampedLevel, clampSeasonLevel(profile?.highestLevel ?? clampedLevel)),
       bio: sanitizeBio(profile?.bio),
@@ -357,6 +442,13 @@ export async function joinStudyRoom(
       totalFocusHours: Math.max(0, Number(profile?.totalFocusHours) || 0),
       hardcorePercent: Math.min(100, Math.max(0, Math.round(Number(profile?.hardcorePercent) || 0))),
       streakDays: Math.max(0, Math.floor(Number(profile?.streakDays) || 0)),
+      ...(typeof profile?.bounty === 'number'
+        ? {
+            bounty: clampBountyValue(profile.bounty),
+            peakBounty: clampBountyValue(profile.peakBounty ?? profile.bounty),
+            bountyTier: sanitizeBountyTier(profile.bountyTier, profile.bounty, profile.totalFocusHours),
+          }
+        : {}),
       todayFocusMs,
       isHost,
       joinedAt: now,
@@ -598,6 +690,7 @@ export async function updateRoomSettings(
       | 'maxMembers'
       | 'sharedGoalTitle'
       | 'sharedGoalTargetMs'
+      | 'nowMode'
     >
   >
 ): Promise<void> {
@@ -741,9 +834,19 @@ export async function updateMemberPresence(
   if (activeTaskDone !== undefined) updates.activeTaskDone = activeTaskDone;
   if (level !== undefined) updates.level = clampSeasonLevel(level);
   if (timerSnapshot) {
+    updates.timerMode = timerSnapshot.mode || 'pomodoro';
     updates.timerPhase = timerSnapshot.phase;
     updates.timerRemainingMs = Math.max(0, Number(timerSnapshot.remainingMs) || 0);
     updates.timerTargetEndAt = timerSnapshot.targetEndAt ?? null;
+    if (timerSnapshot.elapsedMs !== undefined) {
+      updates.timerElapsedMs = Math.max(0, Number(timerSnapshot.elapsedMs) || 0);
+    }
+    if (timerSnapshot.runStart !== undefined) {
+      updates.timerRunStart = timerSnapshot.runStart ?? null;
+    }
+    if (timerSnapshot.nowMode !== undefined) {
+      updates.nowMode = !!timerSnapshot.nowMode;
+    }
   }
   if (profile) {
     if (profile.highestLevel !== undefined) updates.highestLevel = clampSeasonLevel(profile.highestLevel);
@@ -753,6 +856,15 @@ export async function updateMemberPresence(
     if (profile.totalFocusHours !== undefined) updates.totalFocusHours = Math.max(0, Number(profile.totalFocusHours) || 0);
     if (profile.hardcorePercent !== undefined) updates.hardcorePercent = Math.min(100, Math.max(0, Math.round(Number(profile.hardcorePercent) || 0)));
     if (profile.streakDays !== undefined) updates.streakDays = Math.max(0, Math.floor(Number(profile.streakDays) || 0));
+    if (typeof profile.bounty === 'number') updates.bounty = clampBountyValue(profile.bounty);
+    if (typeof profile.peakBounty === 'number') updates.peakBounty = clampBountyValue(profile.peakBounty);
+    if (profile.bountyTier) {
+      updates.bountyTier = sanitizeBountyTier(
+        profile.bountyTier,
+        updates.bounty ?? profile.bounty ?? 100000,
+        profile.totalFocusHours
+      );
+    }
   }
 
   try {
@@ -763,28 +875,64 @@ export async function updateMemberPresence(
 }
 
 /**
- * Broadcast timer update (for Host in synced rooms) with drift-free targetEndTime
+ * Broadcast timer update (for Host in synced rooms) with drift-free targetEndTime and optional Infinite finishEvent
  */
-export async function broadcastRoomTimer(code: string, timer: TimerState): Promise<void> {
+export async function broadcastRoomTimer(
+  code: string,
+  timer: TimerState,
+  finishEvent?: InfiniteFinishEvent | null
+): Promise<void> {
   const user = auth.currentUser;
   if (!user || !code) return;
 
   const normalized = normalizeRoomCode(code);
   const roomRef = doc(db, 'rooms', normalized);
+  const isInfinite = timer.mode === 'infinite';
+
+  const payload: StudyRoomTimer = isInfinite
+    ? {
+        mode: 'infinite',
+        status: timer.status,
+        phase: 'focus',
+        remainingMs: 0,
+        durationMs: 0,
+        cycle: timer.cycle,
+        startedAt: timer.startedAt ?? null,
+        targetEndTime: null,
+        elapsedMs: computeInfiniteElapsedMs(timer),
+        runs: serializeRunsForFirestore(timer.runs),
+        runStart: timer.runStart ?? null,
+        sessionId: timer.sessionId ?? null,
+        ...(finishEvent !== undefined
+          ? {
+              finishEvent: finishEvent
+                ? {
+                    id: finishEvent.id,
+                    sessionId: finishEvent.sessionId,
+                    finishedAt: finishEvent.finishedAt,
+                    totalElapsedMs: finishEvent.totalElapsedMs,
+                    runs: serializeRunsForFirestore(finishEvent.runs),
+                  }
+                : null,
+            }
+          : {}),
+      }
+    : {
+        mode: timer.mode || 'pomodoro',
+        status: timer.status,
+        phase: timer.phase,
+        remainingMs: timer.remainingMs,
+        durationMs: timer.durationMs,
+        cycle: timer.cycle,
+        startedAt: timer.startedAt ?? null,
+        targetEndTime: timer.targetEndTime ?? null,
+      };
 
   try {
     await setDoc(
       roomRef,
       {
-        timer: {
-          status: timer.status,
-          phase: timer.phase,
-          remainingMs: timer.remainingMs,
-          durationMs: timer.durationMs,
-          cycle: timer.cycle,
-          startedAt: timer.startedAt ?? null,
-          targetEndTime: timer.targetEndTime ?? null,
-        },
+        timer: payload,
         updatedAt: Date.now(),
       },
       { merge: true }

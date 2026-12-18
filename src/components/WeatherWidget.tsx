@@ -41,6 +41,8 @@ import {
   type WeatherLocation,
   type WeatherSummary,
 } from '../lib/weatherEngine';
+import type { ClockStyle } from '../types';
+import { getClockFontInlineStyle } from '../lib/clockDisplay';
 
 interface WeatherWidgetProps {
   open: boolean;
@@ -49,6 +51,8 @@ interface WeatherWidgetProps {
   onClose?: () => void;
   onToast?: (msg: string, type?: '' | 'err') => void;
   onWeatherSummaryChange?: (summary: WeatherSummary) => void;
+  nowMode?: boolean;
+  clockStyle?: ClockStyle;
 }
 
 interface HourlyItem {
@@ -73,6 +77,8 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
   isWide = false,
   onToast,
   onWeatherSummaryChange,
+  nowMode = false,
+  clockStyle = 'bold',
 }) => {
 
   const [loading, setLoading] = useState<boolean>(false);
@@ -369,7 +375,9 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
         .map((timeStr: string, i: number): HourlyItem => {
           const idx = currentHourIdx + i;
           return {
-            time: new Date(timeStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            time: nowMode
+              ? 'NOW'
+              : new Date(timeStr).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             temp: data.hourly.temperature_2m?.[idx] ?? 20,
             code: data.hourly.weather_code?.[idx] ?? 0,
             isDay: data.hourly.is_day?.[idx] ?? 1,
@@ -809,8 +817,13 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
                     <div className="flex items-center gap-1.5 mb-1 text-white/70 text-[10.5px] uppercase tracking-wider">
                       <Sunrise className="w-3.5 h-3.5 text-yellow-300" /> Sunrise
                     </div>
-                    <div className="text-base font-bold font-mono">
-                      {data?.daily?.sunrise?.[0]
+                    <div
+                      className="text-base font-bold font-mono"
+                      style={nowMode ? getClockFontInlineStyle(clockStyle) : undefined}
+                    >
+                      {nowMode
+                        ? 'NOW'
+                        : data?.daily?.sunrise?.[0]
                         ? new Date(data.daily.sunrise[0]).toLocaleTimeString([], {
                             hour: '2-digit',
                             minute: '2-digit',
@@ -823,8 +836,13 @@ export const WeatherWidget: React.FC<WeatherWidgetProps> = ({
                     <div className="flex items-center justify-end gap-1.5 mb-1 text-white/70 text-[10.5px] uppercase tracking-wider">
                       Sunset <Sunset className="w-3.5 h-3.5 text-orange-300" />
                     </div>
-                    <div className="text-base font-bold font-mono">
-                      {data?.daily?.sunset?.[0]
+                    <div
+                      className="text-base font-bold font-mono"
+                      style={nowMode ? getClockFontInlineStyle(clockStyle) : undefined}
+                    >
+                      {nowMode
+                        ? 'NOW'
+                        : data?.daily?.sunset?.[0]
                         ? new Date(data.daily.sunset[0]).toLocaleTimeString([], {
                             hour: '2-digit',
                             minute: '2-digit',

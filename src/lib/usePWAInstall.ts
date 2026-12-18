@@ -1,4 +1,10 @@
 import { useEffect, useState } from 'react';
+import {
+  detectAndroidUserAgent,
+  detectIOSUserAgent,
+  isStandaloneDisplay,
+  resolveInstallSurfaceState,
+} from './pwaEngine';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -9,16 +15,20 @@ export function usePWAInstall() {
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
   const [isInstalled, setIsInstalled] = useState(false);
   const [isIOS, setIsIOS] = useState(false);
+  const [isAndroid, setIsAndroid] = useState(false);
 
   useEffect(() => {
     const checkStandalone = () =>
-      window.matchMedia('(display-mode: standalone)').matches ||
-      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+      isStandaloneDisplay(
+        window.matchMedia('(display-mode: standalone)').matches,
+        (window.navigator as unknown as { standalone?: boolean }).standalone
+      );
 
     setIsInstalled(checkStandalone());
 
-    const ua = window.navigator.userAgent.toLowerCase();
-    setIsIOS(/iphone|ipad|ipod/.test(ua));
+    const ua = window.navigator.userAgent || '';
+    setIsIOS(detectIOSUserAgent(ua));
+    setIsAndroid(detectAndroidUserAgent(ua));
 
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
@@ -56,10 +66,20 @@ export function usePWAInstall() {
     return false;
   };
 
+  const isInstallable = !!deferredPrompt;
+  const surfaceState = resolveInstallSurfaceState({
+    isInstalled,
+    isInstallable,
+    isIOS,
+    isAndroid,
+  });
+
   return {
-    isInstallable: !!deferredPrompt,
+    isInstallable,
     isInstalled,
     isIOS,
+    isAndroid,
+    surfaceState,
     install,
   };
 }

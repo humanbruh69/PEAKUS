@@ -4,6 +4,15 @@ import { Icon } from './Icons';
 import type { Settings, TimerPhase, TimerStatus, ModeKey } from '../types';
 import { fmtClock } from '../lib/utils';
 import {
+  formatTimeDisplay,
+  getClockFontInlineStyle,
+  isEffectiveNowMode,
+} from '../lib/clockDisplay';
+import {
+  computeInfiniteElapsedMs,
+  formatCountUpClock,
+} from '../lib/infiniteEngine';
+import {
   SPACE_CATEGORIES,
   SPACES_CUSTOM_EVENT,
   SPACES_FAVORITES_EVENT,
@@ -42,14 +51,19 @@ interface SpaceExperienceProps {
   settings: Settings;
   onUpdateSettings: (s: Settings, path?: string) => void;
   timerState: {
+    mode?: 'pomodoro' | 'countdown' | 'infinite';
     status: TimerStatus;
     phase: TimerPhase;
     remainingMs: number;
     durationMs: number;
+    elapsedMs?: number;
+    runs?: [number, number][];
+    runStart?: number | null;
     cycle: number;
   };
   onToggleTimer: () => void;
   onResetTimer: () => void;
+  onFinishInfiniteTimer?: () => void;
   onSkipTimer: () => void;
   onSetPhase: (p: TimerPhase) => void;
   onOpenTasks: () => void;
@@ -79,6 +93,7 @@ interface SpaceExperienceProps {
   onChangeSpaceVolume: (vol: number) => void;
   onToast: (msg: string, type?: 'err' | '') => void;
   isHost?: boolean;
+  nowMode?: boolean;
   isFs?: boolean;
   onToggleFs?: () => void;
   onSwitchMode?: (mode: ModeKey) => void;
@@ -89,6 +104,7 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
   timerState,
   onToggleTimer,
   onResetTimer,
+  onFinishInfiniteTimer,
   onSetPhase,
   onOpenTasks,
   onOpenSounds,
@@ -114,6 +130,7 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
   onChangeSpaceVolume,
   onToast,
   isHost = false,
+  nowMode,
   isFs = false,
   onToggleFs,
   onSwitchMode,
@@ -148,6 +165,31 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
   const animDisabled = settings.appearance.animation === 'off';
   const lang = settings.language || 'en';
   const phaseOptions = useMemo(() => getSpacePhaseOptions(lang), [lang]);
+
+  const isInfinite =
+    settings.timer.mode === 'infinite' ||
+    timerState.mode === 'infinite' ||
+    activeRoom?.timer?.mode === 'infinite';
+  const effectiveNow = isEffectiveNowMode(
+    nowMode ?? settings.clock.nowMode,
+    activeRoom?.nowMode
+  );
+  const isRoomSyncedFollower = Boolean(activeRoom?.timerMode === 'synced' && !isHost);
+  const clockFontStyle = getClockFontInlineStyle(settings.clock.style);
+  const infiniteElapsedMs = isInfinite ? computeInfiniteElapsedMs(timerState) : 0;
+  const spaceTimerDisplay = formatTimeDisplay(
+    isInfinite ? formatCountUpClock(infiniteElapsedMs) : fmtClock(timerState.remainingMs),
+    effectiveNow
+  );
+  const showFinishInfiniteBtn =
+    isInfinite && (timerState.status !== 'idle' || infiniteElapsedMs > 0) && Boolean(onFinishInfiniteTimer);
+
+  // Enforce Room Synced pace whenever inside an Infinite room / Infinite mode
+  useEffect(() => {
+    if (inRoom && (isInfinite || activeRoom?.timerMode === 'synced')) {
+      setTimerPace('synced');
+    }
+  }, [inRoom, isInfinite, activeRoom?.timerMode]);
 
   // Close room drawers if user leaves room
   useEffect(() => {
@@ -446,19 +488,25 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
                   >
                     <button
                       type="button"
+                      disabled={isInfinite}
                       className={`w-full text-left px-2.5 py-1.5 rounded-lg flex flex-col gap-0.5 transition-colors ${
-                        timerPace === 'personal'
+                        isInfinite
+                          ? 'opacity-40 cursor-not-allowed text-white/50'
+                          : timerPace === 'personal'
                           ? 'bg-[var(--accent)]/25 text-white font-medium'
                           : 'text-white/70 hover:bg-white/10 hover:text-white'
                       }`}
                       onClick={() => {
+                        if (isInfinite) return;
                         setTimerPace('personal');
                         setShowPaceMenu(false);
                         onToast('Switched to Personal Pace.');
                       }}
                     >
                       <span className="font-semibold text-[11px]">Personal Pace</span>
-                      <span className="text-[10px] text-white/50">Run your own focus intervals</span>
+                      <span className="text-[10px] text-white/50">
+                        {isInfinite ? 'Disabled in Infinite Mode' : 'Run your own focus intervals'}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -481,23 +529,29 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
               </AnimatePresence>
             </div>
 
-            {/* Cycle Dots */}
-            <div
-              className="flex items-center gap-1 px-1.5 py-0.5 bg-white/5 rounded-full"
-              title={`Cycle progress: ${currentCycle}/${totalCycles} focus sessions`}
-              aria-label={`Cycle progress: ${currentCycle} of ${totalCycles}`}
-            >
-              {Array.from({ length: totalCycles }).map((_, i) => (
-                <span
-                  key={i}
-                  className={`w-1.5 h-1.5 rounded-full transition-all duration-300 ${
-                    i < currentCycle
-                      ? 'bg-[var(--accent,#ff8a00)] shadow-[0_0_6px_var(--accent,#ff8a00)]'
-                      : 'bg-white/20'
-                  }`}
-                />
-              ))}
-            </div>
+            {/* Cycle Dots (or Infinite badge) */}
+            {isInfinite ? (
+              <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[9.5px] font-semibold text-white/80">
+                ∞ Up
+              </span>
+            ) : (
+              <div
+                className="flex items-center gap-1 px-1.5 py-0.5 bg-white/5 rounded-full"
+                title={`Cycle progress: ${currentCycle}/${totalCycles} focus sessions`}
+                aria-label={`Cycle progress: ${currentCycle} of ${totalCycles}`}
+              >
+                {Array.from({ length: totalCycles }).map((_, i) => (
+                  <span
+                    key={i}
+                    className={`w-1.5 h-1.5 rounded-full transition-all duration-300 ${
+                      i < currentCycle
+                        ? 'bg-[var(--accent,#ff8a00)] shadow-[0_0_6px_var(--accent,#ff8a00)]'
+                        : 'bg-white/20'
+                    }`}
+                  />
+                ))}
+              </div>
+            )}
 
             {/* Collapse / Expand Toggle */}
             <button
@@ -513,20 +567,32 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
 
           {timerCollapsed ? (
             <div className="flex items-center justify-between gap-2 pt-0.5">
-              <span className="text-base font-mono font-bold tabular-nums tracking-tight">
-                {fmtClock(timerState.remainingMs)}
+              <span className="text-base tabular-nums tracking-tight" style={clockFontStyle}>
+                {spaceTimerDisplay}
               </span>
               <div className="flex items-center gap-1">
                 <button
                   type="button"
-                  className="px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 text-[10px] font-semibold"
+                  disabled={isRoomSyncedFollower}
+                  className="px-2 py-0.5 rounded-md bg-white/15 hover:bg-white/25 disabled:opacity-40 text-[10px] font-semibold"
                   onClick={onToggleTimer}
                 >
                   {timerState.status === 'running' ? 'Pause' : 'Start'}
                 </button>
+                {showFinishInfiniteBtn && onFinishInfiniteTimer && (
+                  <button
+                    type="button"
+                    disabled={isRoomSyncedFollower}
+                    className="px-2 py-0.5 rounded-md bg-emerald-500/30 hover:bg-emerald-500/45 disabled:opacity-40 text-[10px] font-semibold text-emerald-100"
+                    onClick={onFinishInfiniteTimer}
+                  >
+                    Finish
+                  </button>
+                )}
                 <button
                   type="button"
-                  className="p-1 text-white/60 hover:text-white"
+                  disabled={isRoomSyncedFollower}
+                  className="p-1 text-white/60 hover:text-white disabled:opacity-40"
                   onClick={onResetTimer}
                   title="Reset (R)"
                   aria-label="Reset Timer"
@@ -540,16 +606,18 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
               {/* Compact Main Timer Display & Primary Actions */}
               <div className="flex items-center justify-between gap-1.5 my-1">
                 <div
-                  className="text-xl sm:text-[21px] font-mono font-bold tabular-nums tracking-tight text-white leading-none"
+                  className="text-xl sm:text-[21px] tabular-nums tracking-tight text-white leading-none"
+                  style={clockFontStyle}
                   data-testid="spaceTimerReadout"
                 >
-                  {fmtClock(timerState.remainingMs)}
+                  {spaceTimerDisplay}
                 </div>
 
                 <div className="flex items-center gap-1">
                   <button
                     type="button"
-                    className={`px-2.5 py-1 rounded-lg font-semibold text-[10.5px] transition-all duration-200 active:scale-95 ${
+                    disabled={isRoomSyncedFollower}
+                    className={`px-2.5 py-1 rounded-lg font-semibold text-[10.5px] transition-all duration-200 active:scale-95 disabled:opacity-40 ${
                       timerState.status === 'running'
                         ? 'bg-amber-400 hover:bg-amber-300 text-black'
                         : 'bg-[var(--accent)] hover:brightness-110 text-[var(--accent-contrast)]'
@@ -560,9 +628,22 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
                     {timerState.status === 'running' ? 'Pause' : 'Start'}
                   </button>
 
+                  {showFinishInfiniteBtn && onFinishInfiniteTimer && (
+                    <button
+                      type="button"
+                      disabled={isRoomSyncedFollower}
+                      className="px-2 py-1 rounded-lg bg-emerald-500/25 hover:bg-emerald-500/40 border border-emerald-400/40 text-emerald-100 text-[10px] font-semibold disabled:opacity-40 transition-all"
+                      onClick={onFinishInfiniteTimer}
+                      data-testid="spaceFinishInfiniteBtn"
+                    >
+                      Finish
+                    </button>
+                  )}
+
                   <button
                     type="button"
-                    className="p-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/70 hover:text-white active:scale-90 transition-all"
+                    disabled={isRoomSyncedFollower}
+                    className="p-1 rounded-lg bg-white/10 hover:bg-white/15 text-white/70 hover:text-white disabled:opacity-40 active:scale-90 transition-all"
                     onClick={onResetTimer}
                     title="Reset Timer (R)"
                     aria-label="Reset Timer"
@@ -575,30 +656,36 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
               {/* Bottom Phase Selectors (Focus | Short Break | Long Break) & Settings */}
               <div className="flex items-center justify-between gap-1 pt-1 border-t border-white/10">
                 <div className="flex items-center gap-0.5 min-w-0">
-                  {phaseOptions.map(opt => {
-                    const isActive = timerState.phase === opt.key;
-                    const shortText =
-                      opt.key === 'short' ? 'Short' : opt.key === 'long' ? 'Long' : opt.label;
-                    return (
-                      <button
-                        key={opt.key}
-                        type="button"
-                        title={opt.label}
-                        className={`relative px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors ${
-                          isActive ? 'text-white font-semibold' : 'text-white/50 hover:text-white/80'
-                        }`}
-                        onClick={() => onSetPhase(opt.key)}
-                      >
-                        {shortText}
-                        {isActive && (
-                          <motion.div
-                            layoutId="spaceActivePhaseIndicator"
-                            className="absolute bottom-0 left-1 right-1 h-0.5 bg-[var(--accent,#ff8a00)] rounded-full"
-                          />
-                        )}
-                      </button>
-                    );
-                  })}
+                  {isInfinite ? (
+                    <span className="text-[10px] font-medium text-white/60 px-1 truncate">
+                      {isRoomSyncedFollower ? 'Host controls timer' : 'Infinite · Host Synced'}
+                    </span>
+                  ) : (
+                    phaseOptions.map(opt => {
+                      const isActive = timerState.phase === opt.key;
+                      const shortText =
+                        opt.key === 'short' ? 'Short' : opt.key === 'long' ? 'Long' : opt.label;
+                      return (
+                        <button
+                          key={opt.key}
+                          type="button"
+                          title={opt.label}
+                          className={`relative px-1.5 py-0.5 text-[10px] font-medium whitespace-nowrap transition-colors ${
+                            isActive ? 'text-white font-semibold' : 'text-white/50 hover:text-white/80'
+                          }`}
+                          onClick={() => onSetPhase(opt.key)}
+                        >
+                          {shortText}
+                          {isActive && (
+                            <motion.div
+                              layoutId="spaceActivePhaseIndicator"
+                              className="absolute bottom-0 left-1 right-1 h-0.5 bg-[var(--accent,#ff8a00)] rounded-full"
+                            />
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
 
                 <button
@@ -1111,11 +1198,16 @@ export const SpaceExperience: React.FC<SpaceExperienceProps> = ({
                           <span className="text-[11px] font-semibold text-white/80">
                             {msg.senderName}
                           </span>
-                          <span className="text-[9px] text-white/40">
-                            {new Date(msg.createdAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
+                          <span
+                            className="text-[9px] text-white/40"
+                            style={effectiveNow ? clockFontStyle : undefined}
+                          >
+                            {effectiveNow
+                              ? 'NOW'
+                              : new Date(msg.createdAt).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
                           </span>
                         </div>
                         <div
